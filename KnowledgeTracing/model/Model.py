@@ -9,6 +9,7 @@ import math
 
 from KnowledgeTracing.hgnn_models import HGNN
 from KnowledgeTracing.Constant import Constants as C
+from KnowledgeTracing.data.target_history import HistoryType
 import torch.nn as nn
 import torch
 from KnowledgeTracing.DirectedGCN.GCN import GCN
@@ -16,11 +17,20 @@ from KnowledgeTracing.DirectedGCN.GCN import GCN
 
 class DKT(nn.Module):
 
-    def __init__(self, hidden_dim, layer_dim, G, adj_in, adj_out, personal_alpha=None):
+    def __init__(self, hidden_dim, layer_dim, G, adj_in, adj_out, personal_alpha=None,
+                 history_mode='none'):
         super(DKT, self).__init__()
         if personal_alpha is not None and (not math.isfinite(personal_alpha) or personal_alpha <= 0):
             raise ValueError('personal_alpha must be a finite positive number')
         self.personal_alpha = personal_alpha
+        if history_mode not in C.HISTORY_MODES:
+            raise ValueError(f'Unknown target history mode: {history_mode}')
+        self.history_mode = history_mode
+        if history_mode != 'none':
+            # Element 0 is same-question history, element 1 is related-question history.
+            self.history_bias = nn.Parameter(torch.zeros(2))
+        if history_mode in ('shared', 'separate'):
+            self.history_weight = nn.Parameter(torch.zeros(1 if history_mode == 'shared' else 2))
         '''initial feature'''
         emb_dim = C.EMB
         emb = nn.Embedding(2 * C.NUM_OF_QUESTIONS, emb_dim)
@@ -92,7 +102,25 @@ class DKT(nn.Module):
         out_h = (1 - theta) * out_h
         emseble_logit = self.fc_ensemble(torch.cat([out_d, out_h], -1))
 
-        return logit_c, logit_t, emseble_logit
+        heads = logit_c, logit_t, emseble_logit
+        if getattr(self, 'history_mode', 'none') == 'none':
+            return heads
+        return (*heads, self._history_correction(x))
+
+    def _history_correction(self, batch):
+        """One correction per next-question target. Full-question KD uses the raw heads."""
+        if not isinstance(batch, dict) or 'history_type' not in batch or 'previous_correct' not in batch:
+            raise ValueError('Target history modes require indexed, annotated interactions.')
+        kind = batch['history_type'][:, 1:]
+        repeat = (kind == HistoryType.IMMEDIATE_REPEAT) | (kind == HistoryType.SPACED_REPEAT)
+        related = kind == HistoryType.NEW_RELATED
+        delta = repeat * self.history_bias[0] + related * self.history_bias[1]
+        if self.history_mode != 'route':
+            sign = batch['previous_correct'][:, 1:].to(delta.dtype) * 2 - 1
+            # For shared weights both indices refer to the same scalar.
+            slope = repeat * self.history_weight[0] + related * self.history_weight[-1]
+            delta = delta + slope * sign
+        return delta
 
     def _population_embeddings(self):
         outgoing = self.net2(self.ques, self.adj_in)

@@ -37,6 +37,7 @@ import torch  # noqa: E402
 from KnowledgeTracing.Constant import Constants as C  # noqa: E402
 from KnowledgeTracing.data import split as split_mod  # noqa: E402
 from KnowledgeTracing.data.dataloader import getTrainLoader, getValidLoader, getTestLoader  # noqa: E402
+from KnowledgeTracing.data.target_history import load_question_concepts  # noqa: E402
 from KnowledgeTracing.evaluation import pipeline  # noqa: E402
 
 
@@ -47,16 +48,18 @@ def parse_args(argv=None):
                         help='static 为共享转移图，personal 为固定先验强度的个人前缀图')
     parser.add_argument('--cahg', choices=('original', 'difficulty'), default='original',
                         help='默认 original；difficulty 按题目难度将每条概念超边分为至多两组')
+    parser.add_argument('--history-mode', choices=C.HISTORY_MODES, default='none',
+                        help='目标题历史修正：none 原模型，route 场景偏置，shared 共享答案权重，separate 分场景答案权重')
     parser.add_argument('--alpha', type=float, help='个人图群体先验的伪计数，默认 5')
     parser.add_argument('--h-file', help='题目—知识点关联矩阵 CSV 的路径')
     parser.add_argument('--device', choices=('cpu', 'cuda'), help='默认优先使用 CUDA')
     parser.add_argument('--stage', default='all',
-                        choices=['split', 'train', 'test', 'export', 'all'],
-                        help='执行阶段；all = train -> test -> export')
+                        choices=['split', 'train', 'test', 'export-valid', 'export', 'all'],
+                        help='export-valid 仅对验证集做分组诊断；all = train -> test -> export')
     parser.add_argument('--epochs', type=int, default=None, help='最大训练轮数（覆盖 Constants.EPOCH）')
     parser.add_argument('--lr', type=float, default=None, help='学习率（覆盖 Constants.LR）')
     parser.add_argument('--batch-size', type=int, default=None, help='batch size（覆盖 Constants.BATCH_SIZE）')
-    parser.add_argument('--seed', type=int, default=None, help='随机种子（覆盖 Constants.SPLIT_SEED）')
+    parser.add_argument('--seed', type=int, default=None, help='训练随机种子（学生划分使用单独的 SPLIT_SEED）')
     parser.add_argument('--resume', default=None,
                         help='断点续训：checkpoint 路径，或填 "last" 使用 outputs 同级的 last.pt')
     parser.add_argument('--train-file', default=None, help='覆盖训练集 CSV 路径')
@@ -71,6 +74,8 @@ def parse_args(argv=None):
         parser.error('--alpha requires --transition personal and a finite positive value')
     if args.transition == 'personal' and args.no_valid:
         parser.error('--transition personal requires an independent validation set')
+    if args.stage == 'export-valid' and args.no_valid:
+        parser.error('--stage export-valid requires a validation set')
     return args
 
 
@@ -89,10 +94,12 @@ def resolve_resume(value):
 def main(argv=None):
     args = parse_args(argv)
 
-    if args.dataset is not None or args.transition is not None or args.cahg == 'difficulty':
+    if (args.dataset is not None or args.transition is not None or args.cahg == 'difficulty'
+            or args.history_mode != 'none' or args.stage == 'export-valid'):
         C.configure_experiment(args.dataset or 'assist2017', args.transition or 'static',
                                5.0 if args.alpha is None else args.alpha,
-                               216 if args.seed is None else args.seed, cahg=args.cahg)
+                               216 if args.seed is None else args.seed, cahg=args.cahg,
+                               history_mode=args.history_mode)
     C.apply_overrides(
         EPOCH=args.epochs,
         LR=args.lr,
@@ -111,7 +118,8 @@ def main(argv=None):
               f'-> {C.SPLIT_DIR}')
         return
 
-    needs_valid = not args.no_valid and args.stage in ('train', 'export', 'all')
+    exporting = args.stage in ('export-valid', 'export', 'all')
+    needs_valid = not args.no_valid and (args.stage == 'train' or exporting)
     if needs_valid and not os.path.isfile(C.VALID_PATH):
         raise FileNotFoundError(f'Missing validation split {C.VALID_PATH}. Run --stage split for {C.DATASET} first.')
     pipeline.setup_logger()
@@ -122,17 +130,23 @@ def main(argv=None):
         torch.cuda.set_device(0)
     pipeline.set_seed(C.SEED)
 
-    logger.info('Dataset=%s | Transition=%s | CAHG=%s | Q=%d | MAX_STEP=%d | BATCH=%d | LR=%g | EPOCH=%d',
-                C.DATASET, C.TRANSITION, C.CAHG, C.NUM_OF_QUESTIONS, C.MAX_STEP, C.BATCH_SIZE, C.LR, C.EPOCH)
+    logger.info('Dataset=%s | Transition=%s | CAHG=%s | History=%s | Q=%d | MAX_STEP=%d | BATCH=%d | LR=%g | EPOCH=%d',
+                C.DATASET, C.TRANSITION, C.CAHG, C.HISTORY_MODE, C.NUM_OF_QUESTIONS,
+                C.MAX_STEP, C.BATCH_SIZE, C.LR, C.EPOCH)
     print(f'Device: {torch.cuda.get_device_name(0) if device.type == "cuda" else device}')
-    print(f'Dataset: {C.DATASET} | Transition: {C.TRANSITION} | CAHG: {C.CAHG} | '
+    print(f'Dataset: {C.DATASET} | Transition: {C.TRANSITION} | CAHG: {C.CAHG} | History: {C.HISTORY_MODE} | '
           f'Questions: {C.NUM_OF_QUESTIONS} | EPOCH: {C.EPOCH}')
 
     loader_options = {'indexed': True, 'personal': C.TRANSITION == 'personal'}
-    train_loader = getTrainLoader(C.TRAIN_PATH, **loader_options) if args.stage in ('train', 'all') else None
-    valid_loader = getValidLoader(C.VALID_PATH, **loader_options) if needs_valid else None
+    eval_options = loader_options
+    if C.HISTORY_MODE != 'none' or exporting:
+        concepts = load_question_concepts(C.H_PATH, C.NUM_OF_QUESTIONS, C.NUM_OF_CONCEPTS)
+        eval_options = dict(loader_options, question_concepts=concepts)
+    train_options = eval_options if C.HISTORY_MODE != 'none' else loader_options
+    train_loader = getTrainLoader(C.TRAIN_PATH, **train_options) if args.stage in ('train', 'all') else None
+    valid_loader = getValidLoader(C.VALID_PATH, **eval_options) if needs_valid else None
     needs_test = args.stage in ('test', 'export', 'all') or (args.stage == 'train' and args.no_valid)
-    test_loader = getTestLoader(C.TEST_PATH, **loader_options) if needs_test else None
+    test_loader = getTestLoader(C.TEST_PATH, **eval_options) if needs_test else None
 
     if args.stage in ('train', 'all'):
         if valid_loader is None:
@@ -150,7 +164,7 @@ def main(argv=None):
         print(f'[test] AUC={result["metrics"]["test_auc"]:.6f} '
               f'ACC={result["metrics"]["test_acc"]:.6f}')
 
-    if args.stage in ('export', 'all'):
+    if exporting:
         from KnowledgeTracing.evaluation import export as export_mod
         ckpt = args.ckpt or os.path.join(C.CKPT_DIR, 'best.pt')
         export_mod.export_all(train_loader, valid_loader, test_loader, device, ckpt=ckpt)

@@ -64,11 +64,20 @@ class lossFunc(nn.Module):
         self.collect = False
         self.last_details = None
 
-    def forward(self, logit_c, logit_t, logit_ensemble, batch):
+    def forward(self, logit_c, logit_t, logit_ensemble, correction=None, batch=None):
+        # Existing three-head callers pass the batch directly after the logits.
+        # History models supply an additional [batch, steps-1] target correction.
+        if batch is None:
+            batch, correction = correction, None
         logits = (logit_c, logit_t, logit_ensemble)
         questions, answers, valid = _next_targets(_nodes(batch), self.q)
         answers = answers.to(logit_c.dtype)
-        pc, pt, pe = [torch.sigmoid(_select_next(value, questions)) for value in logits]
+        target_logits = [_select_next(value, questions) for value in logits]
+        if correction is not None:
+            if correction.shape != valid.shape:
+                raise ValueError('Target history correction must match the shape of next-question targets')
+            target_logits = [value + correction for value in target_logits]
+        pc, pt, pe = [torch.sigmoid(value) for value in target_logits]
 
         # Preserve the baseline's sum of per-student mean BCE across three heads.
         # A singleton tail chunk has no supervised targets and contributes zero CE.

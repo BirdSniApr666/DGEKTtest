@@ -6,6 +6,7 @@ import torch
 from torch.utils.data import Dataset
 
 from KnowledgeTracing.data.split import read_blocks
+from KnowledgeTracing.data.target_history import iter_target_history
 
 
 def _student_chunks(nodes, max_step, personal):
@@ -45,9 +46,11 @@ class PersonalDataset(Dataset):
     With personal=False this supplies the same indexed chunks without edges.
     """
 
-    def __init__(self, path, max_step, num_questions, personal=True):
+    def __init__(self, path, max_step, num_questions, personal=True, *, question_concepts=None):
         if max_step < 1 or num_questions < 1:
             raise ValueError('max_step and num_questions must be positive')
+        if question_concepts is not None and len(question_concepts) != num_questions:
+            raise ValueError('Expected one list of concept tags per question')
         self.samples = []
         for block in read_blocks(path):
             questions, answers = block['questions'], block['answers']
@@ -58,7 +61,14 @@ class PersonalDataset(Dataset):
             if any(a not in (0, 1) for a in answers):
                 raise ValueError(f"Expected binary answers in {path}, block {block['block_id']}")
             nodes = [q - 1 + (1 - a) * num_questions for q, a in zip(questions, answers)]
-            self.samples.extend(_student_chunks(nodes, max_step, personal))
+            chunks = _student_chunks(nodes, max_step, personal)
+            if question_concepts is None:
+                self.samples.extend(chunks)
+            else:
+                history = iter_target_history(questions, answers, question_concepts, max_step)
+                for sample, annotations in zip(chunks, history):
+                    sample.update(annotations)
+                    self.samples.append(sample)
 
     def __len__(self):
         return len(self.samples)
@@ -71,6 +81,9 @@ def collate_personal(samples):
     """Return CPU tensors; row b * max_step + t addresses a single prefix."""
     nodes = torch.from_numpy(np.stack([s['nodes'] for s in samples]))
     batch = {'nodes': nodes}
+    if 'history_type' in samples[0]:
+        for field in ('history_type', 'previous_correct', 'evidence_step'):
+            batch[field] = torch.from_numpy(np.stack([s[field] for s in samples])).long()
     if 'in' not in samples[0]:
         return batch
 

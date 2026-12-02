@@ -58,6 +58,8 @@ LAYERS = 1
 TRANSITION = 'static'
 PERSONAL_ALPHA = 5.0
 CAHG = 'original'
+HISTORY_MODES = ('none', 'route', 'shared', 'separate')
+HISTORY_MODE = 'none'
 MAX_CLUSTERS = 2
 SMOOTHING = 20
 
@@ -108,7 +110,7 @@ def apply_overrides(**kwargs):
     return applied
 
 
-def configure_experiment(dataset, transition, alpha, seed, cahg='original'):
+def configure_experiment(dataset, transition, alpha, seed, cahg='original', history_mode='none'):
     """Set all dataset paths together and isolate named experiment artifacts."""
     if not math.isfinite(alpha) or alpha <= 0:
         raise ValueError('alpha must be finite and strictly positive')
@@ -116,12 +118,16 @@ def configure_experiment(dataset, transition, alpha, seed, cahg='original'):
         raise ValueError(f'Unknown transition mode: {transition}')
     if cahg not in ('original', 'difficulty'):
         raise ValueError(f'Unknown CAHG mode: {cahg}')
+    if history_mode not in HISTORY_MODES:
+        raise ValueError(f'Unknown target history mode: {history_mode}')
     year = {'assist2009': '2009', 'assist2017': '2017'}[dataset]
     data_dir = ROOT_DIR / 'Dataset' / dataset
     split_dir = data_dir / f'split_seed{SPLIT_SEED}'
     variant = 'static' if transition == 'static' else f'personal_alpha{alpha}'
     if cahg == 'difficulty':
         variant += f'_cahg_difficulty_k{MAX_CLUSTERS}_m{SMOOTHING}'
+    if history_mode != 'none':
+        variant += f'_history_{history_mode}'
     run_dir = Path(dataset) / variant / f'seed{seed}'
     apply_overrides(
         DATASET=dataset, DATASET_DIR=data_dir, SPLIT_DIR=split_dir,
@@ -130,7 +136,7 @@ def configure_experiment(dataset, transition, alpha, seed, cahg='original'):
         FULL_TRAIN_PATH=str(data_dir / f'{dataset}_pid_train.csv'),
         TRAIN_PATH=str(split_dir / 'train.csv'), VALID_PATH=str(split_dir / 'valid.csv'),
         TEST_PATH=str(data_dir / f'{dataset}_pid_test.csv'),
-        TRANSITION=transition, PERSONAL_ALPHA=alpha, CAHG=cahg, SEED=seed,
+        TRANSITION=transition, PERSONAL_ALPHA=alpha, CAHG=cahg, HISTORY_MODE=history_mode, SEED=seed,
         OUT_DIR=str(ROOT_DIR / 'outputs' / run_dir),
         CKPT_DIR=str(ROOT_DIR / 'KnowledgeTracing' / 'model' / 'checkpoints' / run_dir),
     )

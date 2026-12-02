@@ -100,11 +100,13 @@ def build_model(device: torch.device):
     adj_out, adj_in = get_adj(C.TRAIN_PATH)
     alpha = C.PERSONAL_ALPHA if C.TRANSITION == 'personal' else None
     model = DKT(C.HIDDEN, C.LAYERS, G, adj_out.to(device), adj_in.to(device),
-                personal_alpha=alpha).to(device)
+                personal_alpha=alpha, history_mode=C.HISTORY_MODE).to(device)
     # The population prior and CAHG are rebuilt from these files on each run.
     model.graph_config = {'dataset': C.DATASET, 'transition': C.TRANSITION, 'alpha': alpha,
                           'train_sha256': file_sha256(C.TRAIN_PATH), 'h_sha256': file_sha256(C.H_PATH),
                           **cahg_config}
+    if C.HISTORY_MODE != 'none':
+        model.graph_config.update(history_mode=C.HISTORY_MODE, history_window=C.MAX_STEP)
     return model
 
 
@@ -150,6 +152,8 @@ def load_checkpoint(path: str, model, optimizer=None):
     # load_state_dict 会自动对齐到模型所在设备。
     state = torch.load(path, map_location='cpu', weights_only=False)
     saved_config = state.get('graph_config') if isinstance(state, dict) else getattr(state, 'graph_config', None)
+    if saved_config is None and getattr(model, 'history_mode', 'none') != 'none':
+        raise ValueError('Legacy checkpoints have no trained target-history weights; use --history-mode none.')
     if saved_config is None and getattr(model, 'graph_config', {}).get('cahg') == 'difficulty':
         raise ValueError('Legacy checkpoints use the original CAHG; choose --cahg original.')
     if saved_config is None and model.personal_alpha is not None:

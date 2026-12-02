@@ -70,6 +70,37 @@ prediction CSV's `prob_mean` is the probability used for both reported metrics.
 Re-evaluate the static control with this version: it excludes padding in
 one-interaction tail chunks that older metrics counted as incorrect answers.
 
+## 同题重做与同概念新题的历史作答实验
+
+以 ASSIST2017 的静态转移图、原始概念超图和已有学生划分为对照。在预测下一题之前，先根据该学生此前所有已记录的题号判断是否重做。重做时取本段内最近一次同题答案，首次作答时取本段内最近一道共享至少一个知识点的旧题答案。每段最多 50 步。仅在更早分段中有历史、或从未见过相关题时，本次预测的显式修正为零。每段第一个位置沿用基线规则，不计入预测。
+
+| 模式 | 在三个预测头上施加的修正 | 新增参数 |
+| --- | --- | --- |
+| M0 `none` | 原始预测 | 0 |
+| M1 `route` | 同题重做、同概念新题各学一个偏置 | 2 |
+| M2 `shared` | 在 M1 上加入一个共享的历史答案权重 | 3 |
+| M3 `separate` | 两种场景分别学习历史答案权重 | 4 |
+
+历史答案用答对 +1、答错 −1 编码。所有新增参数从零开始，训练仍按整体验证 AUC 选择最佳轮次。
+
+在云端仓库根目录运行以下 Bash 命令。第一步使用已有 M0 的 `KnowledgeTracing/model/checkpoints/assist2017/static/seed216/best.pt`。权重存放在其他位置时，通过 `--ckpt` 指定。导出也需要训练集文件，用于重建同一张转移图。
+
+```bash
+base=(python -m KnowledgeTracing.evaluation.run --dataset assist2017 --transition static --cahg original --seed 216 --batch-size 128 --lr 0.001)
+"${base[@]}" --history-mode none --stage export-valid
+```
+
+随后在同一终端用相同配置分别训练 M1、M2、M3，每个模式 20 轮，并从各自的最佳权重导出验证集。若云端已保存某个模式的最佳权重，可单独执行该模式的导出命令。
+
+```bash
+for mode in route shared separate; do
+  "${base[@]}" --history-mode "$mode" --stage train --epochs 20 || break
+  "${base[@]}" --history-mode "$mode" --stage export-valid || break
+done
+```
+
+M0 的结果在 `outputs/assist2017/static/seed216/`，新模式在 `outputs/assist2017/static_history_<mode>/seed216/`。每个目录中的 `predictions_valid.csv` 是逐题预测，`history_groups_valid.csv` 是分组指标。`previous_correct` 留空的行汇总整个场景，0 和 1 的行分别统计上次答错和答对。先对比 M3 与 M2 的 `new_related`、`immediate_repeat` 和 `spaced_repeat`，同时记录整体 AUC、ACC 和 log loss。可用 `block_id` 在同一学生上配对比较各模型的预测。完成验证集选型后，对选定配置执行 `--stage export` 即可导出验证集和测试集的逐题预测及分组指标。
+
 ## Cloud Studio 训练结束后自动释放算力
 
 训练包装脚本在子进程退出后用端口预览发布状态。本机浏览器扩展读取状态后，会关闭所选应用在当前浏览器中的编辑页和学习页。Cloud Studio 通常在所有此类页面都关闭后约 10 分钟释放算力。[Cloud Studio 机时说明](https://ide.cloud.tencent.com/docs/guide/billing/machine_time/compute-time-introduction/)
