@@ -58,6 +58,59 @@ def _summarize_history(frame):
     return summary
 
 
+def _metric_row(name, group):
+    y, p = group['y_true'], group['prob_mean']
+    n = len(y)
+    positives = int(y.sum()) if n else 0
+    actual_rate = float(y.mean()) if n else np.nan
+    pred_mean = float(p.mean()) if n else np.nan
+    return {
+        'metric_group': name,
+        'n': n,
+        'n_positive': positives,
+        'n_negative': n - positives,
+        'actual_correct_rate': actual_rate,
+        'mean_predicted_probability': pred_mean,
+        'calibration_error': (pred_mean - actual_rate) if n else np.nan,
+        'auc': roc_auc_score(y, p) if 0 < positives < n else np.nan,
+        'acc': float((group['y_pred'] == y).mean()) if n else np.nan,
+        'log_loss': log_loss(y, p.to_numpy(dtype=np.float64), labels=[0, 1]) if n else np.nan,
+    }
+
+
+def _summarize_paper_metrics(frame):
+    """Aggregate paper-level metrics: overall, NAUC (MHAKT), RPT (GRKT), and repeat/context views."""
+    new_types = {'new_related', 'new_related_outside_chunk', 'new_concept'}
+    repeat_types = {'immediate_repeat', 'spaced_repeat', 'repeat_outside_chunk'}
+    outside_types = {'repeat_outside_chunk', 'new_related_outside_chunk'}
+    slices = [
+        ('overall', frame),
+        ('NAUC', frame.loc[frame['history_type'].isin(new_types)]),
+        ('RPT_immediate_repeat', frame.loc[frame['history_type'] == 'immediate_repeat']),
+        ('any_repeat', frame.loc[frame['history_type'].isin(repeat_types)]),
+        ('spaced_repeat', frame.loc[frame['history_type'] == 'spaced_repeat']),
+        ('outside_chunk', frame.loc[frame['history_type'].isin(outside_types)]),
+    ]
+    return pd.DataFrame([_metric_row(name, group) for name, group in slices])
+
+
+def _summarize_fail_streaks(frame):
+    """Stratify immediate retries by causal consecutive prior failure count (1..5, 6+)."""
+    retries = frame.loc[(frame['history_type'] == 'immediate_repeat') & (frame['consec_fails'] >= 1)]
+    rows = []
+    for k in range(1, 6):
+        row = _metric_row(str(k), retries.loc[retries['consec_fails'] == k])
+        row['consec_fails_bucket'] = row.pop('metric_group')
+        rows.append(row)
+    row_6p = _metric_row('6+', retries.loc[retries['consec_fails'] >= 6])
+    row_6p['consec_fails_bucket'] = row_6p.pop('metric_group')
+    rows.append(row_6p)
+    cols = ['consec_fails_bucket', 'n', 'n_positive', 'n_negative',
+            'actual_correct_rate', 'mean_predicted_probability', 'calibration_error',
+            'auc', 'acc', 'log_loss']
+    return pd.DataFrame(rows, columns=cols)
+
+
 def export_split(model, loader, loss_func, device, data_path: str,
                  out_path: str, split_name: str) -> Dict:
     """在单个 split 上导出逐时间步预测。"""
@@ -81,6 +134,7 @@ def export_split(model, loader, loss_func, device, data_path: str,
     history_chunks = []
     first_sample = loader.dataset[0]
     has_history = isinstance(first_sample, dict) and 'history_type' in first_sample
+    has_consec_fails = has_history and 'consec_fails' in first_sample
     padded_chunks = 0
 
     for item in details:
@@ -115,9 +169,10 @@ def export_split(model, loader, loss_func, device, data_path: str,
         mean_probs.append(item['p_mean'].numpy())
         if has_history:
             sample = loader.dataset[idx]
-            history_chunks.append(np.column_stack([
-                sample[key][step_idx] for key in ('history_type', 'previous_correct', 'evidence_step')
-            ]))
+            keys = ('history_type', 'previous_correct', 'evidence_step')
+            if has_consec_fails:
+                keys = keys + ('consec_fails',)
+            history_chunks.append(np.column_stack([sample[key][step_idx] for key in keys]))
 
     if not qids:
         raise AssertionError(f'{split_name} 没有可导出的有效时间步')
@@ -147,12 +202,15 @@ def export_split(model, loader, loss_func, device, data_path: str,
     out_dir = os.path.dirname(os.path.abspath(out_path))
     os.makedirs(out_dir, exist_ok=True)
     if has_history:
-        scenario, previous, evidence = np.concatenate(history_chunks).T
+        cols = np.concatenate(history_chunks).T
+        scenario, previous, evidence = cols[:3]
         frame['history_type'] = np.asarray(HISTORY_LABELS)[scenario]
         for column, values in [('previous_correct', previous), ('evidence_step', evidence)]:
             series = pd.Series(values, dtype='Int64')
             frame[column] = series.mask(series < 0)
         frame['evidence_gap'] = frame['step'] - frame['evidence_step']
+        if has_consec_fails:
+            frame['consec_fails'] = cols[3].astype(np.int64)
     frame.to_csv(out_path, index=False)
 
     summary = {'split': split_name, 'csv': os.path.abspath(out_path),
@@ -162,6 +220,13 @@ def export_split(model, loader, loss_func, device, data_path: str,
         groups_path = os.path.join(out_dir, f'history_groups_{split_name}.csv')
         _summarize_history(frame).to_csv(groups_path, index=False)
         summary['history_groups_csv'] = groups_path
+        paper_path = os.path.join(out_dir, f'paper_metrics_{split_name}.csv')
+        _summarize_paper_metrics(frame).to_csv(paper_path, index=False)
+        summary['paper_metrics_csv'] = paper_path
+        if has_consec_fails:
+            streak_path = os.path.join(out_dir, f'fail_streak_{split_name}.csv')
+            _summarize_fail_streaks(frame).to_csv(streak_path, index=False)
+            summary['fail_streak_csv'] = streak_path
     logger.info('导出 %s: %s', split_name, summary)
     print(f'[export] {split_name}: {len(frame)} rows -> {out_path} (auc={auc:.6f})')
     return summary

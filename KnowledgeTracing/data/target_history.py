@@ -42,10 +42,13 @@ def iter_target_history(questions, answers, question_concepts, max_step):
     Chunk starts and padding have no scored target and carry no evidence.
     """
     last_question, last_concept = {}, {}
+    prev_question = -1
+    prev_fail_streak = 0
     for start in range(0, len(questions), max_step):
         history_type = np.zeros(max_step, dtype=np.int8)
         previous_correct = np.full(max_step, -1, dtype=np.int8)
         evidence_step = np.full(max_step, -1, dtype=np.int32)
+        consec_fails = np.zeros(max_step, dtype=np.int32)
         for step, question in enumerate(questions[start:start + max_step]):
             pos = start + step
             concepts = question_concepts[question - 1]
@@ -70,11 +73,19 @@ def iter_target_history(questions, answers, question_concepts, max_step):
                     else:
                         kind = HistoryType.NEW_CONCEPT
                 history_type[step] = kind
+                if question == prev_question:
+                    consec_fails[step] = prev_fail_streak
                 if evidence >= start:
                     evidence_step[step] = evidence - start
                     previous_correct[step] = answers[evidence]
+            ans = answers[pos]
+            if question == prev_question:
+                prev_fail_streak = (prev_fail_streak + 1) if ans == 0 else 0
+            else:
+                prev_question = question
+                prev_fail_streak = 1 if ans == 0 else 0
             last_question[question] = pos
             for tag in concepts:
                 last_concept[tag] = pos
         yield {'history_type': history_type, 'previous_correct': previous_correct,
-               'evidence_step': evidence_step}
+               'evidence_step': evidence_step, 'consec_fails': consec_fails}

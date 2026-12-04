@@ -100,11 +100,14 @@ def build_model(device: torch.device):
     adj_out, adj_in = get_adj(C.TRAIN_PATH)
     alpha = C.PERSONAL_ALPHA if C.TRANSITION == 'personal' else None
     model = DKT(C.HIDDEN, C.LAYERS, G, adj_out.to(device), adj_in.to(device),
-                personal_alpha=alpha, history_mode=C.HISTORY_MODE).to(device)
+                personal_alpha=alpha, history_mode=C.HISTORY_MODE,
+                warmup_steps=C.WARMUP_STEPS).to(device)
     # The population prior and CAHG are rebuilt from these files on each run.
     model.graph_config = {'dataset': C.DATASET, 'transition': C.TRANSITION, 'alpha': alpha,
                           'train_sha256': file_sha256(C.TRAIN_PATH), 'h_sha256': file_sha256(C.H_PATH),
                           **cahg_config}
+    if C.WARMUP_STEPS > 0:
+        model.graph_config['warmup_steps'] = C.WARMUP_STEPS
     if C.HISTORY_MODE != 'none':
         model.graph_config.update(history_mode=C.HISTORY_MODE, history_window=C.MAX_STEP)
     return model
@@ -154,6 +157,8 @@ def load_checkpoint(path: str, model, optimizer=None):
     saved_config = state.get('graph_config') if isinstance(state, dict) else getattr(state, 'graph_config', None)
     if saved_config is None and getattr(model, 'history_mode', 'none') != 'none':
         raise ValueError('Legacy checkpoints have no trained target-history weights; use --history-mode none.')
+    if saved_config is None and getattr(model, 'warmup_steps', 0) > 0:
+        raise ValueError('Legacy checkpoints were trained without warmup prefix; use --warmup-steps 0.')
     if saved_config is None and getattr(model, 'graph_config', {}).get('cahg') == 'difficulty':
         raise ValueError('Legacy checkpoints use the original CAHG; choose --cahg original.')
     if saved_config is None and model.personal_alpha is not None:
@@ -220,13 +225,16 @@ def append_history(path: str, rows: List[Dict]) -> None:
 def train(train_loader, valid_loader, device, epochs: int,
           resume: Optional[str] = None, ckpt_dir: Optional[str] = None,
           out_dir: Optional[str] = None,
-          fallback_loader=None) -> Dict:
-    """训练主循环，按验证集 AUC 保存最优模型。
+          fallback_loader=None, patience: int = 0) -> Dict:
+    """训练主循环，按验证集 AUC 保存最优模型；patience > 0 时启用早停。
 
     Args:
         fallback_loader: 未启用独立验证集时用于监控的 loader（通常为 test，
             仅用于对齐原论文代码行为，会造成信息泄漏，正式实验不应使用）。
+        patience: 连续多少轮验证集 AUC 未刷新最佳值后提前停止；0 表示不早停。
     """
+    if patience < 0:
+        raise ValueError('patience must be a non-negative integer')
     ckpt_dir = ckpt_dir or C.CKPT_DIR
     out_dir = out_dir or C.OUT_DIR
     os.makedirs(ckpt_dir, exist_ok=True)
@@ -255,6 +263,8 @@ def train(train_loader, valid_loader, device, epochs: int,
         print(f'Monitor[{monitor_name}] chunks: {len(monitor_loader.dataset)} / {len(monitor_loader)} batches')
 
     rows = []
+    no_improve = 0
+    early_stopped = False
     for epoch in range(start_epoch, epochs):
         t0 = time.time()
         model, optimizer, train_loss = kt_eval.train_epoch(model, train_loader, optimizer, loss_func)
@@ -269,7 +279,10 @@ def train(train_loader, valid_loader, device, epochs: int,
         is_best = val_auc > best_auc
         if is_best:
             best_auc = val_auc
+            no_improve = 0
             save_checkpoint(best_path, model, optimizer, epoch + 1, best_auc)
+        elif monitor_loader is not None:
+            no_improve += 1
         # 只保留 last.pt 与 best.pt：单个 state_dict 约 40MB，
         # 逐轮留存会让 60 轮训练产生数 GB 冗余产物
         save_checkpoint(os.path.join(ckpt_dir, 'last.pt'),
@@ -294,9 +307,17 @@ def train(train_loader, valid_loader, device, epochs: int,
         print('epoch %2d | loss %.6f | valid_auc %s | acc %s | best %s | %.1fs'
               % (epoch + 1, train_loss, row['valid_auc'], row['valid_acc'],
                  'YES' if is_best else 'no', row['elapsed_sec']))
+        if monitor_loader is not None and patience > 0 and no_improve >= patience:
+            early_stopped = True
+            logger.info('[early_stop] no %s_auc improvement for %d epochs (best=%.6f)',
+                        monitor_name, patience, best_auc)
+            print(f'[early_stop] no {monitor_name}_auc improvement for {patience} epochs '
+                  f'(best={best_auc:.6f})')
+            break
 
     summary = {'epochs_run': len(rows), 'best_auc': best_auc,
-               'best_ckpt': best_path, 'history': history_path}
+               'best_ckpt': best_path, 'history': history_path,
+               'early_stopped': early_stopped}
     logger.info('训练结束: %s', summary)
     return summary
 

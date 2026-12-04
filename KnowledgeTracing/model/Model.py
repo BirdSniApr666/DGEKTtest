@@ -18,7 +18,7 @@ from KnowledgeTracing.DirectedGCN.GCN import GCN
 class DKT(nn.Module):
 
     def __init__(self, hidden_dim, layer_dim, G, adj_in, adj_out, personal_alpha=None,
-                 history_mode='none'):
+                 history_mode='none', warmup_steps=0):
         super(DKT, self).__init__()
         if personal_alpha is not None and (not math.isfinite(personal_alpha) or personal_alpha <= 0):
             raise ValueError('personal_alpha must be a finite positive number')
@@ -26,6 +26,9 @@ class DKT(nn.Module):
         if history_mode not in C.HISTORY_MODES:
             raise ValueError(f'Unknown target history mode: {history_mode}')
         self.history_mode = history_mode
+        if not isinstance(warmup_steps, int) or isinstance(warmup_steps, bool) or warmup_steps < 0:
+            raise ValueError('warmup_steps must be a non-negative integer')
+        self.warmup_steps = warmup_steps
         if history_mode != 'none':
             # Element 0 is same-question history, element 1 is related-question history.
             self.history_bias = nn.Parameter(torch.zeros(2))
@@ -91,6 +94,21 @@ class DKT(nn.Module):
         '''gru'''
         out_h, _ = self.rnn1(x_h)
         out_d, _ = self.rnn2(x_d)
+
+        warmup_cap = getattr(self, 'warmup_steps', 0)
+        if isinstance(x, dict) and 'warmup_len' in x:
+            warmup_len = x['warmup_len']
+            if (warmup_len < 0).any() or (warmup_len > warmup_cap).any():
+                raise ValueError(f'warmup_len outside valid range 0..{warmup_cap}')
+            target_len = x['nodes'].size(1) - warmup_cap
+            if target_len < 1:
+                raise ValueError('Input sequence shorter than configured warmup_steps')
+            offsets = warmup_len.unsqueeze(1) + torch.arange(target_len, device=out_h.device).unsqueeze(0)
+            gather_idx = offsets.unsqueeze(-1).expand(-1, -1, out_h.size(-1))
+            out_h = out_h.gather(1, gather_idx)
+            out_d = out_d.gather(1, gather_idx)
+        elif warmup_cap > 0:
+            raise ValueError('warmup_steps > 0 requires warmup_len in batch')
 
         '''logits'''
         logit_c = self.fc_c(out_h)

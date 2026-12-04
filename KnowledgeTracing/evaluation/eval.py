@@ -33,6 +33,16 @@ def _nodes(batch):
     return nodes.masked_fill(magnitude == 0, -1)
 
 
+def _target_nodes(batch, target_len=None):
+    nodes = _nodes(batch)
+    if isinstance(batch, dict) and 'warmup_len' in batch:
+        if target_len is None:
+            raise ValueError('target_len is required when batch contains warmup_len')
+        offsets = batch['warmup_len'].unsqueeze(1) + torch.arange(target_len, device=nodes.device).unsqueeze(0)
+        return nodes.gather(1, offsets)
+    return nodes
+
+
 def _next_targets(nodes, question_count):
     target = nodes[:, 1:]
     valid = (nodes[:, :-1] >= 0) & (target >= 0)
@@ -70,7 +80,7 @@ class lossFunc(nn.Module):
         if batch is None:
             batch, correction = correction, None
         logits = (logit_c, logit_t, logit_ensemble)
-        questions, answers, valid = _next_targets(_nodes(batch), self.q)
+        questions, answers, valid = _next_targets(_target_nodes(batch, logit_c.size(1)), self.q)
         answers = answers.to(logit_c.dtype)
         target_logits = [_select_next(value, questions) for value in logits]
         if correction is not None:
