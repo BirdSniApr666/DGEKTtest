@@ -79,6 +79,8 @@ def build_model(device: torch.device):
     incidence = pd.read_csv(C.H_PATH, header=None, dtype=np.float32).to_numpy()
     q, k = C.NUM_OF_QUESTIONS, C.NUM_OF_CONCEPTS
     cahg_config = {}
+    learnable_cahg = False
+    cahg_macro_edges = None
     if C.CAHG == 'difficulty':
         incidence, stats = difficulty.build_difficulty_incidence(incidence, q, k, C.TRAIN_PATH)
         cahg_config = {
@@ -91,12 +93,32 @@ def build_model(device: torch.device):
                    f"incidence={incidence.shape}, nnz={incidence.nnz}")
         logger.info(summary)
         print(summary)
+    elif C.CAHG == 'first_diff_concat':
+        incidence, stats = difficulty.build_first_diff_concat_incidence(
+            incidence, q, k, C.TRAIN_PATH, clusters=C.CAHG_CLUSTERS, smoothing=C.SMOOTHING,
+        )
+        learnable_cahg = True
+        cahg_macro_edges = stats['macro_edges']
+        cahg_config = {
+            'cahg': 'first_diff_concat',
+            'cahg_estimator': 'first_attempt_smoothed_error_v1',
+            'cahg_clustering': 'optimal_1d_sse_dp',
+            'cahg_clusters': C.CAHG_CLUSTERS,
+            'cahg_smoothing': C.SMOOTHING,
+            'cahg_learnable_weights': True,
+        }
+        summary = (f"[CAHG first_diff_concat] macro_edges={stats['macro_edges']}, "
+                   f"diff_edges={stats['diff_edges']}, total_edges={stats['num_hyperedges']}, "
+                   f"split_concepts={stats['split_concepts']}, clusters={C.CAHG_CLUSTERS}, "
+                   f"nnz={incidence.nnz}")
+        logger.info(summary)
+        print(summary)
     elif incidence.shape == (q, k):
         incidence = sparse.csr_matrix(incidence)
         incidence = sparse.block_diag([incidence, incidence], format='csr')
     elif incidence.shape != (2*q, 2*k):
         raise ValueError(f'{C.H_PATH}: expected {(q, k)} or {(2*q, 2*k)}, got {incidence.shape}')
-    G = hgut.generate_factorized_G_from_H(incidence).to(device)
+    G = hgut.generate_factorized_G_from_H(incidence, learnable_weights=learnable_cahg).to(device)
     alpha = C.PERSONAL_ALPHA if C.TRANSITION == 'personal' else None
     dtg_config = {}
     if C.DTG_MODE == 'disentangled':
@@ -129,6 +151,8 @@ def build_model(device: torch.device):
         model.graph_config['warmup_steps'] = C.WARMUP_STEPS
     if C.HISTORY_MODE != 'none':
         model.graph_config.update(history_mode=C.HISTORY_MODE, history_window=C.MAX_STEP)
+    if cahg_macro_edges is not None:
+        model.cahg_macro_edges = cahg_macro_edges
     return model
 
 
@@ -180,7 +204,7 @@ def load_checkpoint(path: str, model, optimizer=None):
         raise ValueError('Legacy checkpoints were trained without warmup prefix; use --warmup-steps 0.')
     if saved_config is None and getattr(model, 'dtg_mode', 'original') != 'original':
         raise ValueError('Legacy checkpoints use the original DTG; choose --dtg-mode original.')
-    if saved_config is None and getattr(model, 'graph_config', {}).get('cahg') == 'difficulty':
+    if saved_config is None and getattr(model, 'graph_config', {}).get('cahg') not in (None, 'original'):
         raise ValueError('Legacy checkpoints use the original CAHG; choose --cahg original.')
     if saved_config is None and model.personal_alpha is not None:
         raise ValueError('Legacy checkpoints use the static graph; choose --transition static.')

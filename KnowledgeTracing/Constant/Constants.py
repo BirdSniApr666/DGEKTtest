@@ -57,7 +57,9 @@ kd_loss = 5.00E-06
 LAYERS = 1
 TRANSITION = 'static'
 PERSONAL_ALPHA = 5.0
+CAHG_MODES = ('original', 'difficulty', 'first_diff_concat')
 CAHG = 'original'
+CAHG_CLUSTERS = 3
 DTG_MODES = ('original', 'disentangled')
 DTG_MODE = 'original'
 HISTORY_MODES = ('none', 'route', 'shared', 'separate')
@@ -115,14 +117,18 @@ def apply_overrides(**kwargs):
 
 
 def configure_experiment(dataset, transition, alpha, seed, cahg='original',
-                         history_mode='none', warmup_steps=0, dtg_mode='original'):
+                         history_mode='none', warmup_steps=0, dtg_mode='original',
+                         cahg_clusters=None):
     """Set all dataset paths together and isolate named experiment artifacts."""
     if not math.isfinite(alpha) or alpha <= 0:
         raise ValueError('alpha must be finite and strictly positive')
     if transition not in ('static', 'personal'):
         raise ValueError(f'Unknown transition mode: {transition}')
-    if cahg not in ('original', 'difficulty'):
+    if cahg not in CAHG_MODES:
         raise ValueError(f'Unknown CAHG mode: {cahg}')
+    clusters = CAHG_CLUSTERS if cahg_clusters is None else cahg_clusters
+    if not isinstance(clusters, int) or isinstance(clusters, bool) or clusters < 1:
+        raise ValueError('cahg_clusters must be a positive integer')
     if dtg_mode not in DTG_MODES:
         raise ValueError(f'Unknown DTG mode: {dtg_mode}')
     if transition == 'personal' and dtg_mode != 'original':
@@ -137,6 +143,8 @@ def configure_experiment(dataset, transition, alpha, seed, cahg='original',
     variant = 'static' if transition == 'static' else f'personal_alpha{alpha}'
     if cahg == 'difficulty':
         variant += f'_cahg_difficulty_k{MAX_CLUSTERS}_m{SMOOTHING}'
+    elif cahg == 'first_diff_concat':
+        variant += f'_cahg_first_diff_concat_k{clusters}_m{SMOOTHING}'
     if dtg_mode != 'original':
         variant += f'_dtg_{dtg_mode}'
     if warmup_steps > 0:
@@ -151,7 +159,8 @@ def configure_experiment(dataset, transition, alpha, seed, cahg='original',
         FULL_TRAIN_PATH=str(data_dir / f'{dataset}_pid_train.csv'),
         TRAIN_PATH=str(split_dir / 'train.csv'), VALID_PATH=str(split_dir / 'valid.csv'),
         TEST_PATH=str(data_dir / f'{dataset}_pid_test.csv'),
-        TRANSITION=transition, PERSONAL_ALPHA=alpha, CAHG=cahg, DTG_MODE=dtg_mode,
+        TRANSITION=transition, PERSONAL_ALPHA=alpha, CAHG=cahg,
+        CAHG_CLUSTERS=clusters, DTG_MODE=dtg_mode,
         HISTORY_MODE=history_mode, WARMUP_STEPS=warmup_steps, SEED=seed,
         OUT_DIR=str(ROOT_DIR / 'outputs' / run_dir),
         CKPT_DIR=str(ROOT_DIR / 'KnowledgeTracing' / 'model' / 'checkpoints' / run_dir),

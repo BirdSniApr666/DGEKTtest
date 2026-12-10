@@ -47,8 +47,10 @@ def parse_args(argv=None):
                         help='默认 assist2017')
     parser.add_argument('--transition', choices=('static', 'personal'),
                         help='static 为共享转移图，personal 为固定先验强度的个人前缀图')
-    parser.add_argument('--cahg', choices=('original', 'difficulty'), default='original',
-                        help='默认 original；difficulty 按题目难度将每条概念超边分为至多两组')
+    parser.add_argument('--cahg', choices=C.CAHG_MODES, default='original',
+                        help='默认 original；difficulty 替换难度超边；first_diff_concat 首做难度多视图拼接+可学习超边权重')
+    parser.add_argument('--cahg-clusters', type=int, default=None,
+                        help='仅用于 --cahg first_diff_concat 的每概念最大难度簇数（默认 3）')
     parser.add_argument('--dtg-mode', choices=C.DTG_MODES, default='original',
                         help='DTG 转移图模式：original 原有向转移图，disentangled 去重做自环+同/异质双通道滤波')
     parser.add_argument('--history-mode', choices=C.HISTORY_MODES, default='none',
@@ -83,6 +85,11 @@ def parse_args(argv=None):
         parser.error('--transition personal requires an independent validation set')
     if args.transition == 'personal' and args.dtg_mode != 'original':
         parser.error('--dtg-mode disentangled cannot be combined with --transition personal')
+    if args.cahg_clusters is not None:
+        if args.cahg != 'first_diff_concat':
+            parser.error('--cahg-clusters requires --cahg first_diff_concat')
+        if args.cahg_clusters < 1:
+            parser.error('--cahg-clusters must be a positive integer')
     if args.stage == 'export-valid' and args.no_valid:
         parser.error('--stage export-valid requires a validation set')
     if args.warmup_steps < 0:
@@ -107,14 +114,14 @@ def resolve_resume(value):
 def main(argv=None):
     args = parse_args(argv)
 
-    if (args.dataset is not None or args.transition is not None or args.cahg == 'difficulty'
+    if (args.dataset is not None or args.transition is not None or args.cahg != 'original'
             or args.dtg_mode != 'original' or args.history_mode != 'none'
             or args.warmup_steps > 0 or args.stage == 'export-valid'):
         C.configure_experiment(args.dataset or 'assist2017', args.transition or 'static',
                                5.0 if args.alpha is None else args.alpha,
                                216 if args.seed is None else args.seed, cahg=args.cahg,
                                history_mode=args.history_mode, warmup_steps=args.warmup_steps,
-                               dtg_mode=args.dtg_mode)
+                               dtg_mode=args.dtg_mode, cahg_clusters=args.cahg_clusters)
     C.apply_overrides(
         EPOCH=args.epochs,
         LR=args.lr,
