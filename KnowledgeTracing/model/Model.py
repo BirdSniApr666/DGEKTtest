@@ -15,10 +15,50 @@ import torch
 from KnowledgeTracing.DirectedGCN.GCN import GCN, HighPassGCN
 
 
+class SeqDiffEncoder(nn.Module):
+    """LPKT-inspired gated consecutive-step difference residual encoder.
+
+    For each valid step t >= 1 with a valid predecessor t - 1, encodes the
+    non-degenerate transition triplet [x_t, x_t - x_{t-1}, |x_t - x_{t-1}|]
+    into a bounded gated residual (sigmoid(gate) * tanh(gain)). Zero-initializing
+    the output projection guarantees exact identity parity with the base encoder
+    at step 0 of training while preserving immediate gradient flow.
+    """
+
+    def __init__(self, emb_dim, bottleneck_dim=None):
+        super().__init__()
+        if emb_dim < 1:
+            raise ValueError('emb_dim must be positive')
+        hidden = max(1, emb_dim // 4) if bottleneck_dim is None else bottleneck_dim
+        if hidden < 1:
+            raise ValueError('bottleneck_dim must be positive')
+        self.bottleneck_dim = hidden
+        self.in_proj = nn.Linear(3 * emb_dim, 2 * hidden)
+        self.out_proj = nn.Linear(hidden, emb_dim, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+
+    def forward(self, x, valid):
+        # x: [B, T, D], valid: [B, T, 1] bool
+        if x.size(1) <= 1:
+            return x.masked_fill(~valid, 0)
+        x_prev = torch.zeros_like(x)
+        x_prev[:, 1:, :] = x[:, :-1, :]
+        has_prev = torch.zeros_like(valid)
+        has_prev[:, 1:, :] = valid[:, :-1, :]
+        active = valid & has_prev
+
+        diff = (x - x_prev).masked_fill(~active, 0)
+        features = torch.cat((x.masked_fill(~active, 0), diff, diff.abs()), dim=-1)
+        gain, gate = self.in_proj(features).chunk(2, dim=-1)
+        delta = self.out_proj(torch.sigmoid(gate) * torch.tanh(gain))
+        return (x + delta.masked_fill(~active, 0)).masked_fill(~valid, 0)
+
+
 class DKT(nn.Module):
 
     def __init__(self, hidden_dim, layer_dim, G, adj_in, adj_out, personal_alpha=None,
-                 history_mode='none', warmup_steps=0, dtg_mode='original', dtg_adjs=None):
+                 history_mode='none', warmup_steps=0, dtg_mode='original', dtg_adjs=None,
+                 seq_diff=False):
         super(DKT, self).__init__()
         if personal_alpha is not None and (not math.isfinite(personal_alpha) or personal_alpha <= 0):
             raise ValueError('personal_alpha must be a finite positive number')
@@ -34,6 +74,9 @@ class DKT(nn.Module):
         if dtg_mode != 'original' and personal_alpha is not None:
             raise ValueError('Disentangled DTG does not support personal transition graphs')
         self.dtg_mode = dtg_mode
+        if not isinstance(seq_diff, bool):
+            raise ValueError('seq_diff must be a boolean')
+        self.seq_diff = seq_diff
         if history_mode != 'none':
             # Element 0 is same-question history, element 1 is related-question history.
             self.history_bias = nn.Parameter(torch.zeros(2))
@@ -90,6 +133,11 @@ class DKT(nn.Module):
         self.w2 = nn.Linear(hidden_dim, hidden_dim)
 
         self.sigmoid = nn.Sigmoid()
+        if seq_diff:
+            # Allocated after backbone modules so RNG initialization of shared layers
+            # remains identical to the seq_diff=False anchor under the same seed.
+            self.seq_diff_h = SeqDiffEncoder(C.EMB)
+            self.seq_diff_d = SeqDiffEncoder(C.EMB)
 
     def forward(self, x):
         '''SkillGraph: HGCN'''
@@ -115,6 +163,11 @@ class DKT(nn.Module):
                 raise ValueError('personal transitions require prefix counts and indexed interaction nodes')
             x_h = x.matmul(ques_h)
             x_d = x.matmul(self._population_embeddings())
+
+        if getattr(self, 'seq_diff', False):
+            valid = ~pad if isinstance(x, dict) else (x.abs().sum(dim=-1, keepdim=True) > 0)
+            x_h = self.seq_diff_h(x_h, valid)
+            x_d = self.seq_diff_d(x_d, valid)
 
         '''gru'''
         out_h, _ = self.rnn1(x_h)

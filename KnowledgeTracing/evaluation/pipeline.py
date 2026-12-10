@@ -137,16 +137,23 @@ def build_model(device: torch.device):
         model = DKT(C.HIDDEN, C.LAYERS, G, None, None,
                     personal_alpha=alpha, history_mode=C.HISTORY_MODE,
                     warmup_steps=C.WARMUP_STEPS, dtg_mode=C.DTG_MODE,
-                    dtg_adjs=dtg_adjs).to(device)
+                    dtg_adjs=dtg_adjs, seq_diff=C.SEQ_DIFF).to(device)
     else:
         adj_out, adj_in = get_adj(C.TRAIN_PATH)
         model = DKT(C.HIDDEN, C.LAYERS, G, adj_out.to(device), adj_in.to(device),
                     personal_alpha=alpha, history_mode=C.HISTORY_MODE,
-                    warmup_steps=C.WARMUP_STEPS, dtg_mode=C.DTG_MODE).to(device)
+                    warmup_steps=C.WARMUP_STEPS, dtg_mode=C.DTG_MODE,
+                    seq_diff=C.SEQ_DIFF).to(device)
     # The population prior and CAHG are rebuilt from these files on each run.
     model.graph_config = {'dataset': C.DATASET, 'transition': C.TRANSITION, 'alpha': alpha,
                           'train_sha256': file_sha256(C.TRAIN_PATH), 'h_sha256': file_sha256(C.H_PATH),
                           **cahg_config, **dtg_config}
+    if C.SEQ_DIFF:
+        model.graph_config.update(seq_diff=True, seq_diff_arch='lpkt_gated_v1')
+        summary = (f"[SeqDiff] enabled=True, arch=lpkt_gated_v1, "
+                   f"emb={C.EMB}, bottleneck={model.seq_diff_h.bottleneck_dim}")
+        logger.info(summary)
+        print(summary)
     if C.WARMUP_STEPS > 0:
         model.graph_config['warmup_steps'] = C.WARMUP_STEPS
     if C.HISTORY_MODE != 'none':
@@ -202,6 +209,8 @@ def load_checkpoint(path: str, model, optimizer=None):
         raise ValueError('Legacy checkpoints have no trained target-history weights; use --history-mode none.')
     if saved_config is None and getattr(model, 'warmup_steps', 0) > 0:
         raise ValueError('Legacy checkpoints were trained without warmup prefix; use --warmup-steps 0.')
+    if saved_config is None and getattr(model, 'seq_diff', False):
+        raise ValueError('Legacy checkpoints were trained without --seq-diff; omit --seq-diff.')
     if saved_config is None and getattr(model, 'dtg_mode', 'original') != 'original':
         raise ValueError('Legacy checkpoints use the original DTG; choose --dtg-mode original.')
     if saved_config is None and getattr(model, 'graph_config', {}).get('cahg') not in (None, 'original'):

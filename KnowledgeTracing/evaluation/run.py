@@ -53,6 +53,8 @@ def parse_args(argv=None):
                         help='仅用于 --cahg first_diff_concat 的每概念最大难度簇数（默认 3）')
     parser.add_argument('--dtg-mode', choices=C.DTG_MODES, default='original',
                         help='DTG 转移图模式：original 原有向转移图，disentangled 去重做自环+同/异质双通道滤波')
+    parser.add_argument('--seq-diff', action='store_true',
+                        help='启用 LPKT 风格连续步差分门控残差输入（[x_t, x_t - x_{t-1}, |x_t - x_{t-1}|]）')
     parser.add_argument('--history-mode', choices=C.HISTORY_MODES, default='none',
                         help='目标题历史修正：none 原模型，route 场景偏置，shared 共享答案权重，separate 分场景答案权重')
     parser.add_argument('--warmup-steps', type=int, default=0,
@@ -115,13 +117,14 @@ def main(argv=None):
     args = parse_args(argv)
 
     if (args.dataset is not None or args.transition is not None or args.cahg != 'original'
-            or args.dtg_mode != 'original' or args.history_mode != 'none'
+            or args.dtg_mode != 'original' or args.seq_diff or args.history_mode != 'none'
             or args.warmup_steps > 0 or args.stage == 'export-valid'):
         C.configure_experiment(args.dataset or 'assist2017', args.transition or 'static',
                                5.0 if args.alpha is None else args.alpha,
                                216 if args.seed is None else args.seed, cahg=args.cahg,
                                history_mode=args.history_mode, warmup_steps=args.warmup_steps,
-                               dtg_mode=args.dtg_mode, cahg_clusters=args.cahg_clusters)
+                               dtg_mode=args.dtg_mode, cahg_clusters=args.cahg_clusters,
+                               seq_diff=args.seq_diff)
     C.apply_overrides(
         EPOCH=args.epochs,
         LR=args.lr,
@@ -153,13 +156,13 @@ def main(argv=None):
         torch.cuda.set_device(0)
     pipeline.set_seed(C.SEED)
 
-    logger.info('Dataset=%s | Transition=%s | CAHG=%s | DTG=%s | History=%s | Warmup=%d | Patience=%d | '
+    logger.info('Dataset=%s | Transition=%s | CAHG=%s | DTG=%s | SeqDiff=%s | History=%s | Warmup=%d | Patience=%d | '
                 'Q=%d | MAX_STEP=%d | BATCH=%d | LR=%g | EPOCH=%d',
-                C.DATASET, C.TRANSITION, C.CAHG, C.DTG_MODE, C.HISTORY_MODE, C.WARMUP_STEPS, C.PATIENCE,
+                C.DATASET, C.TRANSITION, C.CAHG, C.DTG_MODE, C.SEQ_DIFF, C.HISTORY_MODE, C.WARMUP_STEPS, C.PATIENCE,
                 C.NUM_OF_QUESTIONS, C.MAX_STEP, C.BATCH_SIZE, C.LR, C.EPOCH)
     print(f'Device: {torch.cuda.get_device_name(0) if device.type == "cuda" else device}')
     print(f'Dataset: {C.DATASET} | Transition: {C.TRANSITION} | CAHG: {C.CAHG} | DTG: {C.DTG_MODE} | '
-          f'History: {C.HISTORY_MODE} | Warmup: {C.WARMUP_STEPS} | Patience: {C.PATIENCE} | '
+          f'SeqDiff: {C.SEQ_DIFF} | History: {C.HISTORY_MODE} | Warmup: {C.WARMUP_STEPS} | Patience: {C.PATIENCE} | '
           f'Questions: {C.NUM_OF_QUESTIONS} | EPOCH: {C.EPOCH}')
 
     loader_options = {'indexed': True, 'personal': C.TRANSITION == 'personal',

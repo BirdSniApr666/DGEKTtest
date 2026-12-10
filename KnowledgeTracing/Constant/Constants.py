@@ -62,6 +62,7 @@ CAHG = 'original'
 CAHG_CLUSTERS = 3
 DTG_MODES = ('original', 'disentangled')
 DTG_MODE = 'original'
+SEQ_DIFF = False
 HISTORY_MODES = ('none', 'route', 'shared', 'separate')
 HISTORY_MODE = 'none'
 WARMUP_STEPS = 0
@@ -118,7 +119,7 @@ def apply_overrides(**kwargs):
 
 def configure_experiment(dataset, transition, alpha, seed, cahg='original',
                          history_mode='none', warmup_steps=0, dtg_mode='original',
-                         cahg_clusters=None):
+                         cahg_clusters=None, seq_diff=False):
     """Set all dataset paths together and isolate named experiment artifacts."""
     if not math.isfinite(alpha) or alpha <= 0:
         raise ValueError('alpha must be finite and strictly positive')
@@ -133,6 +134,8 @@ def configure_experiment(dataset, transition, alpha, seed, cahg='original',
         raise ValueError(f'Unknown DTG mode: {dtg_mode}')
     if transition == 'personal' and dtg_mode != 'original':
         raise ValueError('Disentangled DTG does not support --transition personal')
+    if not isinstance(seq_diff, bool):
+        raise ValueError('seq_diff must be a boolean')
     if history_mode not in HISTORY_MODES:
         raise ValueError(f'Unknown target history mode: {history_mode}')
     if not isinstance(warmup_steps, int) or isinstance(warmup_steps, bool) or warmup_steps < 0:
@@ -147,6 +150,8 @@ def configure_experiment(dataset, transition, alpha, seed, cahg='original',
         variant += f'_cahg_first_diff_concat_k{clusters}_m{SMOOTHING}'
     if dtg_mode != 'original':
         variant += f'_dtg_{dtg_mode}'
+    if seq_diff:
+        variant += '_seq_diff'
     if warmup_steps > 0:
         variant += f'_warmup{warmup_steps}'
     if history_mode != 'none':
@@ -160,7 +165,7 @@ def configure_experiment(dataset, transition, alpha, seed, cahg='original',
         TRAIN_PATH=str(split_dir / 'train.csv'), VALID_PATH=str(split_dir / 'valid.csv'),
         TEST_PATH=str(data_dir / f'{dataset}_pid_test.csv'),
         TRANSITION=transition, PERSONAL_ALPHA=alpha, CAHG=cahg,
-        CAHG_CLUSTERS=clusters, DTG_MODE=dtg_mode,
+        CAHG_CLUSTERS=clusters, DTG_MODE=dtg_mode, SEQ_DIFF=seq_diff,
         HISTORY_MODE=history_mode, WARMUP_STEPS=warmup_steps, SEED=seed,
         OUT_DIR=str(ROOT_DIR / 'outputs' / run_dir),
         CKPT_DIR=str(ROOT_DIR / 'KnowledgeTracing' / 'model' / 'checkpoints' / run_dir),
