@@ -1,7 +1,7 @@
 import torch.nn as nn
 import torch.nn.functional as F
 import torch
-from KnowledgeTracing.DirectedGCN.layers import GraphConvolution
+from KnowledgeTracing.DirectedGCN.layers import GraphConvolution, HighPassGraphConvolution
 
 
 class GCN(nn.Module):
@@ -38,3 +38,17 @@ class GCN(nn.Module):
             mixed = mixed + self.gc2.bias
         mixed = F.relu(mixed).reshape(*nodes.shape, messages.size(-1))
         return mixed.masked_fill(nodes.unsqueeze(-1) < 0, 0)
+
+
+class HighPassGCN(nn.Module):
+    """Two-layer high-pass GCN for cross-question heterophilic transitions."""
+
+    def __init__(self, nfeat, nhid, nclass, init_gamma=0.5):
+        super(HighPassGCN, self).__init__()
+        self.gc1 = HighPassGraphConvolution(nfeat, nhid, init_gamma=init_gamma)
+        self.gc2 = HighPassGraphConvolution(nhid, nclass, init_gamma=init_gamma)
+
+    def forward(self, x, adj):
+        x1 = F.relu(self.gc1(x, adj))
+        x2 = F.relu(self.gc2(x1, adj))
+        return x2

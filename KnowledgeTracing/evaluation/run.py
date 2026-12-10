@@ -49,6 +49,8 @@ def parse_args(argv=None):
                         help='static 为共享转移图，personal 为固定先验强度的个人前缀图')
     parser.add_argument('--cahg', choices=('original', 'difficulty'), default='original',
                         help='默认 original；difficulty 按题目难度将每条概念超边分为至多两组')
+    parser.add_argument('--dtg-mode', choices=C.DTG_MODES, default='original',
+                        help='DTG 转移图模式：original 原有向转移图，disentangled 去重做自环+同/异质双通道滤波')
     parser.add_argument('--history-mode', choices=C.HISTORY_MODES, default='none',
                         help='目标题历史修正：none 原模型，route 场景偏置，shared 共享答案权重，separate 分场景答案权重')
     parser.add_argument('--warmup-steps', type=int, default=0,
@@ -79,6 +81,8 @@ def parse_args(argv=None):
         parser.error('--alpha requires --transition personal and a finite positive value')
     if args.transition == 'personal' and args.no_valid:
         parser.error('--transition personal requires an independent validation set')
+    if args.transition == 'personal' and args.dtg_mode != 'original':
+        parser.error('--dtg-mode disentangled cannot be combined with --transition personal')
     if args.stage == 'export-valid' and args.no_valid:
         parser.error('--stage export-valid requires a validation set')
     if args.warmup_steps < 0:
@@ -104,11 +108,13 @@ def main(argv=None):
     args = parse_args(argv)
 
     if (args.dataset is not None or args.transition is not None or args.cahg == 'difficulty'
-            or args.history_mode != 'none' or args.warmup_steps > 0 or args.stage == 'export-valid'):
+            or args.dtg_mode != 'original' or args.history_mode != 'none'
+            or args.warmup_steps > 0 or args.stage == 'export-valid'):
         C.configure_experiment(args.dataset or 'assist2017', args.transition or 'static',
                                5.0 if args.alpha is None else args.alpha,
                                216 if args.seed is None else args.seed, cahg=args.cahg,
-                               history_mode=args.history_mode, warmup_steps=args.warmup_steps)
+                               history_mode=args.history_mode, warmup_steps=args.warmup_steps,
+                               dtg_mode=args.dtg_mode)
     C.apply_overrides(
         EPOCH=args.epochs,
         LR=args.lr,
@@ -140,13 +146,14 @@ def main(argv=None):
         torch.cuda.set_device(0)
     pipeline.set_seed(C.SEED)
 
-    logger.info('Dataset=%s | Transition=%s | CAHG=%s | History=%s | Warmup=%d | Patience=%d | '
+    logger.info('Dataset=%s | Transition=%s | CAHG=%s | DTG=%s | History=%s | Warmup=%d | Patience=%d | '
                 'Q=%d | MAX_STEP=%d | BATCH=%d | LR=%g | EPOCH=%d',
-                C.DATASET, C.TRANSITION, C.CAHG, C.HISTORY_MODE, C.WARMUP_STEPS, C.PATIENCE,
+                C.DATASET, C.TRANSITION, C.CAHG, C.DTG_MODE, C.HISTORY_MODE, C.WARMUP_STEPS, C.PATIENCE,
                 C.NUM_OF_QUESTIONS, C.MAX_STEP, C.BATCH_SIZE, C.LR, C.EPOCH)
     print(f'Device: {torch.cuda.get_device_name(0) if device.type == "cuda" else device}')
-    print(f'Dataset: {C.DATASET} | Transition: {C.TRANSITION} | CAHG: {C.CAHG} | History: {C.HISTORY_MODE} | '
-          f'Warmup: {C.WARMUP_STEPS} | Patience: {C.PATIENCE} | Questions: {C.NUM_OF_QUESTIONS} | EPOCH: {C.EPOCH}')
+    print(f'Dataset: {C.DATASET} | Transition: {C.TRANSITION} | CAHG: {C.CAHG} | DTG: {C.DTG_MODE} | '
+          f'History: {C.HISTORY_MODE} | Warmup: {C.WARMUP_STEPS} | Patience: {C.PATIENCE} | '
+          f'Questions: {C.NUM_OF_QUESTIONS} | EPOCH: {C.EPOCH}')
 
     loader_options = {'indexed': True, 'personal': C.TRANSITION == 'personal',
                       'warmup_steps': C.WARMUP_STEPS}

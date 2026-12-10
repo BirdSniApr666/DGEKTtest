@@ -26,7 +26,7 @@ from scipy import sparse
 from torch import optim as optima
 
 from KnowledgeTracing.Constant import Constants as C
-from KnowledgeTracing.DirectedGCN.load_data import get_adj
+from KnowledgeTracing.DirectedGCN.load_data import get_adj, get_disentangled_adj
 from KnowledgeTracing.hgnn_models import difficulty, hypergraph_utils as hgut
 from KnowledgeTracing.model.Model import DKT
 from KnowledgeTracing.evaluation import eval as kt_eval
@@ -97,15 +97,34 @@ def build_model(device: torch.device):
     elif incidence.shape != (2*q, 2*k):
         raise ValueError(f'{C.H_PATH}: expected {(q, k)} or {(2*q, 2*k)}, got {incidence.shape}')
     G = hgut.generate_factorized_G_from_H(incidence).to(device)
-    adj_out, adj_in = get_adj(C.TRAIN_PATH)
     alpha = C.PERSONAL_ALPHA if C.TRANSITION == 'personal' else None
-    model = DKT(C.HIDDEN, C.LAYERS, G, adj_out.to(device), adj_in.to(device),
-                personal_alpha=alpha, history_mode=C.HISTORY_MODE,
-                warmup_steps=C.WARMUP_STEPS).to(device)
+    dtg_config = {}
+    if C.DTG_MODE == 'disentangled':
+        dtg_adjs, dtg_stats = get_disentangled_adj(C.TRAIN_PATH, return_stats=True)
+        dtg_adjs = {key: mat.to(device) for key, mat in dtg_adjs.items()}
+        dtg_config = {
+            'dtg_mode': 'disentangled',
+            'dtg_builder': 'run_first_cross_q_v1',
+        }
+        summary = (f"[DTG disentangled] raw_transitions={dtg_stats['raw_transitions']}, "
+                   f"stripped_same_q={dtg_stats['stripped_same_q']}, "
+                   f"homo_edges={dtg_stats['homo_edges']} (nnz={dtg_stats['homo_nnz']}), "
+                   f"het_edges={dtg_stats['het_edges']} (nnz={dtg_stats['het_nnz']})")
+        logger.info(summary)
+        print(summary)
+        model = DKT(C.HIDDEN, C.LAYERS, G, None, None,
+                    personal_alpha=alpha, history_mode=C.HISTORY_MODE,
+                    warmup_steps=C.WARMUP_STEPS, dtg_mode=C.DTG_MODE,
+                    dtg_adjs=dtg_adjs).to(device)
+    else:
+        adj_out, adj_in = get_adj(C.TRAIN_PATH)
+        model = DKT(C.HIDDEN, C.LAYERS, G, adj_out.to(device), adj_in.to(device),
+                    personal_alpha=alpha, history_mode=C.HISTORY_MODE,
+                    warmup_steps=C.WARMUP_STEPS, dtg_mode=C.DTG_MODE).to(device)
     # The population prior and CAHG are rebuilt from these files on each run.
     model.graph_config = {'dataset': C.DATASET, 'transition': C.TRANSITION, 'alpha': alpha,
                           'train_sha256': file_sha256(C.TRAIN_PATH), 'h_sha256': file_sha256(C.H_PATH),
-                          **cahg_config}
+                          **cahg_config, **dtg_config}
     if C.WARMUP_STEPS > 0:
         model.graph_config['warmup_steps'] = C.WARMUP_STEPS
     if C.HISTORY_MODE != 'none':
@@ -159,6 +178,8 @@ def load_checkpoint(path: str, model, optimizer=None):
         raise ValueError('Legacy checkpoints have no trained target-history weights; use --history-mode none.')
     if saved_config is None and getattr(model, 'warmup_steps', 0) > 0:
         raise ValueError('Legacy checkpoints were trained without warmup prefix; use --warmup-steps 0.')
+    if saved_config is None and getattr(model, 'dtg_mode', 'original') != 'original':
+        raise ValueError('Legacy checkpoints use the original DTG; choose --dtg-mode original.')
     if saved_config is None and getattr(model, 'graph_config', {}).get('cahg') == 'difficulty':
         raise ValueError('Legacy checkpoints use the original CAHG; choose --cahg original.')
     if saved_config is None and model.personal_alpha is not None:

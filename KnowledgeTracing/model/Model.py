@@ -12,13 +12,13 @@ from KnowledgeTracing.Constant import Constants as C
 from KnowledgeTracing.data.target_history import HistoryType
 import torch.nn as nn
 import torch
-from KnowledgeTracing.DirectedGCN.GCN import GCN
+from KnowledgeTracing.DirectedGCN.GCN import GCN, HighPassGCN
 
 
 class DKT(nn.Module):
 
     def __init__(self, hidden_dim, layer_dim, G, adj_in, adj_out, personal_alpha=None,
-                 history_mode='none', warmup_steps=0):
+                 history_mode='none', warmup_steps=0, dtg_mode='original', dtg_adjs=None):
         super(DKT, self).__init__()
         if personal_alpha is not None and (not math.isfinite(personal_alpha) or personal_alpha <= 0):
             raise ValueError('personal_alpha must be a finite positive number')
@@ -29,6 +29,11 @@ class DKT(nn.Module):
         if not isinstance(warmup_steps, int) or isinstance(warmup_steps, bool) or warmup_steps < 0:
             raise ValueError('warmup_steps must be a non-negative integer')
         self.warmup_steps = warmup_steps
+        if dtg_mode not in C.DTG_MODES:
+            raise ValueError(f'Unknown DTG mode: {dtg_mode}')
+        if dtg_mode != 'original' and personal_alpha is not None:
+            raise ValueError('Disentangled DTG does not support personal transition graphs')
+        self.dtg_mode = dtg_mode
         if history_mode != 'none':
             # Element 0 is same-question history, element 1 is related-question history.
             self.history_bias = nn.Parameter(torch.zeros(2))
@@ -44,11 +49,31 @@ class DKT(nn.Module):
         self.register_buffer('ques', emb.weight.detach())
         '''generate two graphs'''
         self.G = G
-        self.adj_out = adj_out
-        self.adj_in = adj_in
-        '''DGCN'''
-        self.net1 = GCN(nfeat=C.EMB, nhid=C.EMB, nclass=int(C.EMB / 2))
-        self.net2 = GCN(nfeat=C.EMB, nhid=C.EMB, nclass=int(C.EMB / 2))
+        if dtg_mode == 'disentangled':
+            required = ('homo_out', 'homo_in', 'het_out', 'het_in')
+            if not isinstance(dtg_adjs, dict) or any(key not in dtg_adjs for key in required):
+                raise ValueError(f'dtg_mode="disentangled" requires dtg_adjs dict with keys {required}')
+            if C.EMB < 4 or C.EMB % 4 != 0:
+                raise ValueError(f'dtg_mode="disentangled" requires C.EMB divisible by 4, got {C.EMB}')
+            self.adj_out = None
+            self.adj_in = None
+            self.adj_homo_out = dtg_adjs['homo_out']
+            self.adj_homo_in = dtg_adjs['homo_in']
+            self.adj_het_out = dtg_adjs['het_out']
+            self.adj_het_in = dtg_adjs['het_in']
+            '''Disentangled DGCN (Low-Pass Homophilic + High-Pass Heterophilic)'''
+            hid = C.EMB // 2
+            out_ch = C.EMB // 4
+            self.net_homo_out = GCN(nfeat=C.EMB, nhid=hid, nclass=out_ch)
+            self.net_homo_in = GCN(nfeat=C.EMB, nhid=hid, nclass=out_ch)
+            self.net_het_out = HighPassGCN(nfeat=C.EMB, nhid=hid, nclass=out_ch)
+            self.net_het_in = HighPassGCN(nfeat=C.EMB, nhid=hid, nclass=out_ch)
+        else:
+            self.adj_out = adj_out
+            self.adj_in = adj_in
+            '''DGCN'''
+            self.net1 = GCN(nfeat=C.EMB, nhid=C.EMB, nclass=int(C.EMB / 2))
+            self.net2 = GCN(nfeat=C.EMB, nhid=C.EMB, nclass=int(C.EMB / 2))
 
         '''HGCN'''
         self.net = HGNN(in_ch=C.EMB,
@@ -141,6 +166,12 @@ class DKT(nn.Module):
         return delta
 
     def _population_embeddings(self):
+        if getattr(self, 'dtg_mode', 'original') == 'disentangled':
+            homo_out = self.net_homo_out(self.ques, self.adj_homo_out)
+            het_out = self.net_het_out(self.ques, self.adj_het_out)
+            homo_in = self.net_homo_in(self.ques, self.adj_homo_in)
+            het_in = self.net_het_in(self.ques, self.adj_het_in)
+            return torch.cat((homo_out, het_out, homo_in, het_in), dim=-1)
         outgoing = self.net2(self.ques, self.adj_in)
         incoming = self.net1(self.ques, self.adj_out)
         return torch.cat((outgoing, incoming), dim=-1)
