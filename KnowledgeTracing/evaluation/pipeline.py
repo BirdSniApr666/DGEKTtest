@@ -137,21 +137,25 @@ def build_model(device: torch.device):
         model = DKT(C.HIDDEN, C.LAYERS, G, None, None,
                     personal_alpha=alpha, history_mode=C.HISTORY_MODE,
                     warmup_steps=C.WARMUP_STEPS, dtg_mode=C.DTG_MODE,
-                    dtg_adjs=dtg_adjs, seq_diff=C.SEQ_DIFF).to(device)
+                    dtg_adjs=dtg_adjs, seq_diff=C.SEQ_DIFF,
+                    seq_diff_branch=C.SEQ_DIFF_BRANCH).to(device)
     else:
         adj_out, adj_in = get_adj(C.TRAIN_PATH)
         model = DKT(C.HIDDEN, C.LAYERS, G, adj_out.to(device), adj_in.to(device),
                     personal_alpha=alpha, history_mode=C.HISTORY_MODE,
                     warmup_steps=C.WARMUP_STEPS, dtg_mode=C.DTG_MODE,
-                    seq_diff=C.SEQ_DIFF).to(device)
+                    seq_diff=C.SEQ_DIFF, seq_diff_branch=C.SEQ_DIFF_BRANCH).to(device)
     # The population prior and CAHG are rebuilt from these files on each run.
     model.graph_config = {'dataset': C.DATASET, 'transition': C.TRANSITION, 'alpha': alpha,
                           'train_sha256': file_sha256(C.TRAIN_PATH), 'h_sha256': file_sha256(C.H_PATH),
                           **cahg_config, **dtg_config}
     if C.SEQ_DIFF:
         model.graph_config.update(seq_diff=True, seq_diff_arch='lpkt_gated_v1')
-        summary = (f"[SeqDiff] enabled=True, arch=lpkt_gated_v1, "
-                   f"emb={C.EMB}, bottleneck={model.seq_diff_h.bottleneck_dim}")
+        if C.SEQ_DIFF_BRANCH != 'both':
+            model.graph_config['seq_diff_branch'] = C.SEQ_DIFF_BRANCH
+        enc = getattr(model, 'seq_diff_h', None) or model.seq_diff_d
+        summary = (f"[SeqDiff] enabled=True, arch=lpkt_gated_v1, branch={C.SEQ_DIFF_BRANCH}, "
+                   f"emb={C.EMB}, bottleneck={enc.bottleneck_dim}")
         logger.info(summary)
         print(summary)
     if C.WARMUP_STEPS > 0:

@@ -58,7 +58,7 @@ class DKT(nn.Module):
 
     def __init__(self, hidden_dim, layer_dim, G, adj_in, adj_out, personal_alpha=None,
                  history_mode='none', warmup_steps=0, dtg_mode='original', dtg_adjs=None,
-                 seq_diff=False):
+                 seq_diff=False, seq_diff_branch='both'):
         super(DKT, self).__init__()
         if personal_alpha is not None and (not math.isfinite(personal_alpha) or personal_alpha <= 0):
             raise ValueError('personal_alpha must be a finite positive number')
@@ -76,7 +76,12 @@ class DKT(nn.Module):
         self.dtg_mode = dtg_mode
         if not isinstance(seq_diff, bool):
             raise ValueError('seq_diff must be a boolean')
+        if seq_diff_branch not in C.SEQ_DIFF_BRANCHES:
+            raise ValueError(f'Unknown seq_diff_branch: {seq_diff_branch}')
+        if not seq_diff and seq_diff_branch != 'both':
+            raise ValueError('seq_diff_branch requires seq_diff=True')
         self.seq_diff = seq_diff
+        self.seq_diff_branch = seq_diff_branch
         if history_mode != 'none':
             # Element 0 is same-question history, element 1 is related-question history.
             self.history_bias = nn.Parameter(torch.zeros(2))
@@ -136,8 +141,10 @@ class DKT(nn.Module):
         if seq_diff:
             # Allocated after backbone modules so RNG initialization of shared layers
             # remains identical to the seq_diff=False anchor under the same seed.
-            self.seq_diff_h = SeqDiffEncoder(C.EMB)
-            self.seq_diff_d = SeqDiffEncoder(C.EMB)
+            if seq_diff_branch in ('both', 'cahg'):
+                self.seq_diff_h = SeqDiffEncoder(C.EMB)
+            if seq_diff_branch in ('both', 'dtg'):
+                self.seq_diff_d = SeqDiffEncoder(C.EMB)
 
     def forward(self, x):
         '''SkillGraph: HGCN'''
@@ -166,8 +173,11 @@ class DKT(nn.Module):
 
         if getattr(self, 'seq_diff', False):
             valid = ~pad if isinstance(x, dict) else (x.abs().sum(dim=-1, keepdim=True) > 0)
-            x_h = self.seq_diff_h(x_h, valid)
-            x_d = self.seq_diff_d(x_d, valid)
+            branch = getattr(self, 'seq_diff_branch', 'both')
+            if branch in ('both', 'cahg'):
+                x_h = self.seq_diff_h(x_h, valid)
+            if branch in ('both', 'dtg'):
+                x_d = self.seq_diff_d(x_d, valid)
 
         '''gru'''
         out_h, _ = self.rnn1(x_h)

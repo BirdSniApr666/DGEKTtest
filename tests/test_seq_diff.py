@@ -266,6 +266,131 @@ class SeqDiffTests(unittest.TestCase):
             self.assertEqual(Path(C.CKPT_DIR),
                              self.root / 'KnowledgeTracing' / 'model' / 'checkpoints' / expected_rel)
 
+    def test_single_branch_modes_parity_isolation_guards_and_cli(self):
+        path = self.root / 'train.csv'
+        path.write_text(
+            '8\n1,1,1,2,2,3,1,2\n1,1,1,1,1,2,1,1\n0,0,1,0,1,0,1,0\n'
+            '6\n2,2,3,3,1,2\n1,1,2,2,1,1\n0,0,0,1,0,1\n',
+            encoding='utf-8',
+        )
+        h_path = self.root / 'H.csv'
+        h_path.write_text('1,0\n1,0\n0,1\n', encoding='utf-8')
+
+        with patch.multiple(C, TRAIN_PATH=str(path), H_PATH=str(h_path),
+                            VALID_PATH=str(self.root / 'missing-valid.csv'),
+                            TEST_PATH=str(self.root / 'missing-test.csv'),
+                            FULL_TRAIN_PATH=str(self.root / 'missing-full.csv'),
+                            NUM_OF_QUESTIONS=3, NUM_OF_CONCEPTS=2, EMB=8, HIDDEN=6,
+                            MAX_STEP=4, WARMUP_STEPS=2, TRANSITION='static', CAHG='original',
+                            DTG_MODE='disentangled', HISTORY_MODE='none',
+                            SEQ_DIFF=False, SEQ_DIFF_BRANCH='both'):
+            pipeline.set_seed(216)
+            m_s1 = pipeline.build_model(torch.device('cpu'))
+            with patch.multiple(C, SEQ_DIFF=True, SEQ_DIFF_BRANCH='both'):
+                pipeline.set_seed(216)
+                m_both = pipeline.build_model(torch.device('cpu'))
+            with patch.multiple(C, SEQ_DIFF=True, SEQ_DIFF_BRANCH='cahg'):
+                pipeline.set_seed(216)
+                m_cahg = pipeline.build_model(torch.device('cpu'))
+            with patch.multiple(C, SEQ_DIFF=True, SEQ_DIFF_BRANCH='dtg'):
+                pipeline.set_seed(216)
+                m_dtg = pipeline.build_model(torch.device('cpu'))
+
+            # 1) Module presence & exact parameter counts.
+            self.assertTrue(hasattr(m_cahg, 'seq_diff_h') and not hasattr(m_cahg, 'seq_diff_d'))
+            self.assertTrue(hasattr(m_dtg, 'seq_diff_d') and not hasattr(m_dtg, 'seq_diff_h'))
+            n_base = sum(p.numel() for p in m_s1.parameters())
+            n_enc = sum(p.numel() for p in m_cahg.seq_diff_h.parameters())
+            self.assertEqual(sum(p.numel() for p in m_cahg.parameters()), n_base + n_enc)
+            self.assertEqual(sum(p.numel() for p in m_dtg.parameters()), n_base + n_enc)
+            self.assertEqual(sum(p.numel() for p in m_both.parameters()), n_base + 2 * n_enc)
+
+            ds = PersonalDataset(path, max_step=4, num_questions=3, personal=False, warmup_steps=2)
+            batch = next(iter(DataLoader(ds, batch_size=len(ds), collate_fn=collate_personal)))
+
+            # 2) Zero-init exact bitwise parity with S1 backbone under identical seed.
+            with torch.no_grad():
+                h_s1 = m_s1(batch)
+                for m_var in (m_both, m_cahg, m_dtg):
+                    for a, b in zip(m_var(batch), h_s1):
+                        torch.testing.assert_close(a, b, atol=0.0, rtol=0.0)
+
+            # 3) Strict branch isolation when SeqDiff weights become non-zero.
+            with torch.no_grad():
+                m_cahg.seq_diff_h.out_proj.weight.normal_(0.0, 0.2)
+                m_dtg.seq_diff_d.out_proj.weight.normal_(0.0, 0.2)
+                lc_c, lt_c, le_c = m_cahg(batch)
+                lc_d, lt_d, le_d = m_dtg(batch)
+            self.assertFalse(torch.allclose(lc_c, h_s1[0]))
+            torch.testing.assert_close(lt_c, h_s1[1], atol=0.0, rtol=0.0)
+            self.assertFalse(torch.allclose(le_c, h_s1[2]))
+            torch.testing.assert_close(lc_d, h_s1[0], atol=0.0, rtol=0.0)
+            self.assertFalse(torch.allclose(lt_d, h_s1[1]))
+            self.assertFalse(torch.allclose(le_d, h_s1[2]))
+
+            # 4) graph_config compatibility & cross-load guards.
+            self.assertNotIn('seq_diff', m_s1.graph_config)
+            self.assertNotIn('seq_diff_branch', m_both.graph_config)
+            self.assertEqual(m_cahg.graph_config['seq_diff_branch'], 'cahg')
+            self.assertEqual(m_dtg.graph_config['seq_diff_branch'], 'dtg')
+
+            ckpt_path = self.root / 'branch.pt'
+            models = (m_s1, m_both, m_cahg, m_dtg)
+            for i, src in enumerate(models):
+                torch.save({'model': src.state_dict(), 'graph_config': src.graph_config,
+                            'epoch': 3}, ckpt_path)
+                for j, dst in enumerate(models):
+                    if i == j:
+                        self.assertEqual(pipeline.load_checkpoint(str(ckpt_path), dst)[1], 3)
+                    else:
+                        with self.assertRaises(ValueError):
+                            pipeline.load_checkpoint(str(ckpt_path), dst)
+
+            # Legacy checkpoint rejected by single-branch models specifically via --seq-diff guard.
+            with patch.multiple(C, WARMUP_STEPS=0, DTG_MODE='original'):
+                m_plain = pipeline.build_model(torch.device('cpu'))
+                torch.save({'model': m_plain.state_dict(), 'epoch': 1}, ckpt_path)
+                for branch in ('cahg', 'dtg'):
+                    with patch.multiple(C, SEQ_DIFF=True, SEQ_DIFF_BRANCH=branch):
+                        m_single = pipeline.build_model(torch.device('cpu'))
+                    with self.assertRaisesRegex(ValueError, '--seq-diff'):
+                        pipeline.load_checkpoint(str(ckpt_path), m_single)
+
+            # Invalid combinations raise ValueError.
+            with self.assertRaises(ValueError):
+                DKT(6, 1, m_s1.G, None, None, dtg_mode='original', seq_diff=False, seq_diff_branch='cahg')
+            with self.assertRaises(ValueError):
+                DKT(6, 1, m_s1.G, None, None, dtg_mode='original', seq_diff=True, seq_diff_branch='invalid')
+
+        # 5) CLI validation & isolated artifact directories.
+        with self.assertRaises(SystemExit):
+            run.parse_args(['--seq-diff-branch', 'cahg'])
+        with self.assertRaises(ValueError):
+            C.configure_experiment('assist2017', 'static', 5.0, 216, seq_diff=False, seq_diff_branch='dtg')
+
+        split_meta = {'train': {'blocks': 1}, 'valid': {'blocks': 1}}
+        cases = [
+            (['--stage', 'split', '--dtg-mode', 'disentangled', '--seq-diff',
+              '--seq-diff-branch', 'cahg', '--warmup-steps', '25'],
+             'cahg', 'static_dtg_disentangled_seq_diff_cahg_warmup25'),
+            (['--stage', 'split', '--dtg-mode', 'disentangled', '--seq-diff',
+              '--seq-diff-branch', 'dtg', '--warmup-steps', '25'],
+             'dtg', 'static_dtg_disentangled_seq_diff_dtg_warmup25'),
+            (['--stage', 'split', '--dtg-mode', 'disentangled', '--seq-diff',
+              '--seq-diff-branch', 'both', '--warmup-steps', '25'],
+             'both', 'static_dtg_disentangled_seq_diff_warmup25'),
+        ]
+        for argv, exp_branch, exp_variant in cases:
+            with patch.dict(vars(C)), patch.object(C, 'ROOT_DIR', self.root), \
+                    patch.object(run.split_mod, 'split_blocks', return_value=split_meta):
+                run.main(argv)
+                self.assertTrue(C.SEQ_DIFF)
+                self.assertEqual(C.SEQ_DIFF_BRANCH, exp_branch)
+                expected_rel = Path('assist2017') / exp_variant / 'seed216'
+                self.assertEqual(Path(C.OUT_DIR), self.root / 'outputs' / expected_rel)
+                self.assertEqual(Path(C.CKPT_DIR),
+                                 self.root / 'KnowledgeTracing' / 'model' / 'checkpoints' / expected_rel)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -63,6 +63,8 @@ CAHG_CLUSTERS = 3
 DTG_MODES = ('original', 'disentangled')
 DTG_MODE = 'original'
 SEQ_DIFF = False
+SEQ_DIFF_BRANCHES = ('both', 'cahg', 'dtg')
+SEQ_DIFF_BRANCH = 'both'
 HISTORY_MODES = ('none', 'route', 'shared', 'separate')
 HISTORY_MODE = 'none'
 WARMUP_STEPS = 0
@@ -119,7 +121,7 @@ def apply_overrides(**kwargs):
 
 def configure_experiment(dataset, transition, alpha, seed, cahg='original',
                          history_mode='none', warmup_steps=0, dtg_mode='original',
-                         cahg_clusters=None, seq_diff=False):
+                         cahg_clusters=None, seq_diff=False, seq_diff_branch='both'):
     """Set all dataset paths together and isolate named experiment artifacts."""
     if not math.isfinite(alpha) or alpha <= 0:
         raise ValueError('alpha must be finite and strictly positive')
@@ -136,6 +138,10 @@ def configure_experiment(dataset, transition, alpha, seed, cahg='original',
         raise ValueError('Disentangled DTG does not support --transition personal')
     if not isinstance(seq_diff, bool):
         raise ValueError('seq_diff must be a boolean')
+    if seq_diff_branch not in SEQ_DIFF_BRANCHES:
+        raise ValueError(f'Unknown seq_diff_branch: {seq_diff_branch}')
+    if not seq_diff and seq_diff_branch != 'both':
+        raise ValueError('seq_diff_branch requires seq_diff=True')
     if history_mode not in HISTORY_MODES:
         raise ValueError(f'Unknown target history mode: {history_mode}')
     if not isinstance(warmup_steps, int) or isinstance(warmup_steps, bool) or warmup_steps < 0:
@@ -151,7 +157,7 @@ def configure_experiment(dataset, transition, alpha, seed, cahg='original',
     if dtg_mode != 'original':
         variant += f'_dtg_{dtg_mode}'
     if seq_diff:
-        variant += '_seq_diff'
+        variant += '_seq_diff' if seq_diff_branch == 'both' else f'_seq_diff_{seq_diff_branch}'
     if warmup_steps > 0:
         variant += f'_warmup{warmup_steps}'
     if history_mode != 'none':
@@ -166,6 +172,7 @@ def configure_experiment(dataset, transition, alpha, seed, cahg='original',
         TEST_PATH=str(data_dir / f'{dataset}_pid_test.csv'),
         TRANSITION=transition, PERSONAL_ALPHA=alpha, CAHG=cahg,
         CAHG_CLUSTERS=clusters, DTG_MODE=dtg_mode, SEQ_DIFF=seq_diff,
+        SEQ_DIFF_BRANCH=seq_diff_branch,
         HISTORY_MODE=history_mode, WARMUP_STEPS=warmup_steps, SEED=seed,
         OUT_DIR=str(ROOT_DIR / 'outputs' / run_dir),
         CKPT_DIR=str(ROOT_DIR / 'KnowledgeTracing' / 'model' / 'checkpoints' / run_dir),
