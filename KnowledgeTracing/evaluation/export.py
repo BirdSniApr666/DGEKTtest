@@ -12,7 +12,9 @@ from sklearn.metrics import log_loss, roc_auc_score
 
 from KnowledgeTracing.Constant import Constants as C
 from KnowledgeTracing.data.split import iter_chunks
-from KnowledgeTracing.data.target_history import HISTORY_LABELS
+from KnowledgeTracing.data.target_history import (
+    FAIL_STREAK_BUCKET_LABELS, HISTORY_LABELS, bucketize_consec_fails,
+)
 from KnowledgeTracing.evaluation import eval as kt_eval
 from KnowledgeTracing.evaluation import pipeline
 
@@ -111,6 +113,42 @@ def _summarize_fail_streaks(frame):
     return pd.DataFrame(rows, columns=cols)
 
 
+def _summarize_fail_streaks_fine(frame):
+    """Fine consecutive-failure stratification (0..7, 8-10, 11-15, 16+) plus 6+ and 12+ rollups."""
+    cf = frame['consec_fails'].to_numpy(dtype=np.int64)
+    bucket_ids = bucketize_consec_fails(cf)
+    rows = []
+    for bid, label in enumerate(FAIL_STREAK_BUCKET_LABELS):
+        row = _metric_row(label, frame.loc[bucket_ids == bid])
+        row['consec_fails_bucket'] = row.pop('metric_group')
+        rows.append(row)
+    for label, mask in (('6+_all', cf >= 6), ('12+_memo', cf >= 12)):
+        row = _metric_row(label, frame.loc[mask])
+        row['consec_fails_bucket'] = row.pop('metric_group')
+        rows.append(row)
+    cols = ['consec_fails_bucket', 'n', 'n_positive', 'n_negative',
+            'actual_correct_rate', 'mean_predicted_probability', 'calibration_error',
+            'auc', 'acc', 'log_loss']
+    return pd.DataFrame(rows, columns=cols)
+
+
+def _summarize_outside_visibility(frame, warmup_steps):
+    """Stratify outside-chunk targets by whether prior evidence lies inside the warmup prefix."""
+    gap = frame['evidence_global_gap'].to_numpy(dtype=np.int64)
+    step = frame['step'].to_numpy(dtype=np.int64)
+    visible = (gap >= 0) & (gap <= step + int(warmup_steps))
+    ht = frame['history_type'].to_numpy()
+    slices = [
+        ('repeat_outside_visible', (ht == 'repeat_outside_chunk') & visible),
+        ('repeat_outside_invisible', (ht == 'repeat_outside_chunk') & (~visible)),
+        ('new_related_outside_visible', (ht == 'new_related_outside_chunk') & visible),
+        ('new_related_outside_invisible', (ht == 'new_related_outside_chunk') & (~visible)),
+        ('outside_chunk_visible', np.isin(ht, ['repeat_outside_chunk', 'new_related_outside_chunk']) & visible),
+        ('outside_chunk_invisible', np.isin(ht, ['repeat_outside_chunk', 'new_related_outside_chunk']) & (~visible)),
+    ]
+    return pd.DataFrame([_metric_row(name, frame.loc[mask]) for name, mask in slices])
+
+
 def export_split(model, loader, loss_func, device, data_path: str,
                  out_path: str, split_name: str) -> Dict:
     """在单个 split 上导出逐时间步预测。"""
@@ -135,6 +173,7 @@ def export_split(model, loader, loss_func, device, data_path: str,
     first_sample = loader.dataset[0]
     has_history = isinstance(first_sample, dict) and 'history_type' in first_sample
     has_consec_fails = has_history and 'consec_fails' in first_sample
+    has_global_gap = has_history and 'evidence_global_gap' in first_sample
     padded_chunks = 0
 
     for item in details:
@@ -172,6 +211,8 @@ def export_split(model, loader, loss_func, device, data_path: str,
             keys = ('history_type', 'previous_correct', 'evidence_step')
             if has_consec_fails:
                 keys = keys + ('consec_fails',)
+            if has_global_gap:
+                keys = keys + ('evidence_global_gap',)
             history_chunks.append(np.column_stack([sample[key][step_idx] for key in keys]))
 
     if not qids:
@@ -209,8 +250,12 @@ def export_split(model, loader, loss_func, device, data_path: str,
             series = pd.Series(values, dtype='Int64')
             frame[column] = series.mask(series < 0)
         frame['evidence_gap'] = frame['step'] - frame['evidence_step']
+        col_cursor = 3
         if has_consec_fails:
-            frame['consec_fails'] = cols[3].astype(np.int64)
+            frame['consec_fails'] = cols[col_cursor].astype(np.int64)
+            col_cursor += 1
+        if has_global_gap:
+            frame['evidence_global_gap'] = cols[col_cursor].astype(np.int64)
     frame.to_csv(out_path, index=False)
 
     summary = {'split': split_name, 'csv': os.path.abspath(out_path),
@@ -227,6 +272,15 @@ def export_split(model, loader, loss_func, device, data_path: str,
             streak_path = os.path.join(out_dir, f'fail_streak_{split_name}.csv')
             _summarize_fail_streaks(frame).to_csv(streak_path, index=False)
             summary['fail_streak_csv'] = streak_path
+            streak_fine_path = os.path.join(out_dir, f'fail_streak_fine_{split_name}.csv')
+            _summarize_fail_streaks_fine(frame).to_csv(streak_fine_path, index=False)
+            summary['fail_streak_fine_csv'] = streak_fine_path
+        if has_global_gap:
+            vis_path = os.path.join(out_dir, f'outside_chunk_visibility_{split_name}.csv')
+            _summarize_outside_visibility(frame, getattr(model, 'warmup_steps', C.WARMUP_STEPS)).to_csv(
+                vis_path, index=False,
+            )
+            summary['outside_chunk_visibility_csv'] = vis_path
     logger.info('导出 %s: %s', split_name, summary)
     print(f'[export] {split_name}: {len(frame)} rows -> {out_path} (auc={auc:.6f})')
     return summary

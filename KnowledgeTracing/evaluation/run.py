@@ -59,6 +59,8 @@ def parse_args(argv=None):
                         help='仅用于 --seq-diff：选择挂载分支（both 双支路，cahg 仅 CAHG，dtg 仅 DTG）')
     parser.add_argument('--history-mode', choices=C.HISTORY_MODES, default='none',
                         help='目标题历史修正：none 原模型，route 场景偏置，shared 共享答案权重，separate 分场景答案权重')
+    parser.add_argument('--fail-streak-mode', choices=C.FAIL_STREAK_MODES, default='none',
+                        help='S5a 细桶连错计数校准：none 关闭，bias 每桶校准偏置，interact 计数桶嵌入与隐态交互')
     parser.add_argument('--warmup-steps', type=int, default=0,
                         help='跨块重叠历史前缀步数（0 为原版 50 步独立切块，推荐 25）')
     parser.add_argument('--patience', type=int, default=0,
@@ -122,14 +124,16 @@ def main(argv=None):
 
     if (args.dataset is not None or args.transition is not None or args.cahg != 'original'
             or args.dtg_mode != 'original' or args.seq_diff or args.history_mode != 'none'
-            or args.warmup_steps > 0 or args.stage == 'export-valid'):
+            or args.fail_streak_mode != 'none' or args.warmup_steps > 0
+            or args.stage == 'export-valid'):
         C.configure_experiment(args.dataset or 'assist2017', args.transition or 'static',
                                5.0 if args.alpha is None else args.alpha,
                                216 if args.seed is None else args.seed, cahg=args.cahg,
                                history_mode=args.history_mode, warmup_steps=args.warmup_steps,
                                dtg_mode=args.dtg_mode, cahg_clusters=args.cahg_clusters,
                                seq_diff=args.seq_diff,
-                               seq_diff_branch=args.seq_diff_branch or 'both')
+                               seq_diff_branch=args.seq_diff_branch or 'both',
+                               fail_streak_mode=args.fail_streak_mode)
     C.apply_overrides(
         EPOCH=args.epochs,
         LR=args.lr,
@@ -162,22 +166,24 @@ def main(argv=None):
     pipeline.set_seed(C.SEED)
 
     seq_diff_desc = f'{C.SEQ_DIFF}({C.SEQ_DIFF_BRANCH})' if C.SEQ_DIFF else 'False'
-    logger.info('Dataset=%s | Transition=%s | CAHG=%s | DTG=%s | SeqDiff=%s | History=%s | Warmup=%d | Patience=%d | '
+    logger.info('Dataset=%s | Transition=%s | CAHG=%s | DTG=%s | SeqDiff=%s | History=%s | FailStreak=%s | Warmup=%d | Patience=%d | '
                 'Q=%d | MAX_STEP=%d | BATCH=%d | LR=%g | EPOCH=%d',
-                C.DATASET, C.TRANSITION, C.CAHG, C.DTG_MODE, seq_diff_desc, C.HISTORY_MODE, C.WARMUP_STEPS, C.PATIENCE,
+                C.DATASET, C.TRANSITION, C.CAHG, C.DTG_MODE, seq_diff_desc, C.HISTORY_MODE, C.FAIL_STREAK_MODE, C.WARMUP_STEPS, C.PATIENCE,
                 C.NUM_OF_QUESTIONS, C.MAX_STEP, C.BATCH_SIZE, C.LR, C.EPOCH)
     print(f'Device: {torch.cuda.get_device_name(0) if device.type == "cuda" else device}')
     print(f'Dataset: {C.DATASET} | Transition: {C.TRANSITION} | CAHG: {C.CAHG} | DTG: {C.DTG_MODE} | '
-          f'SeqDiff: {seq_diff_desc} | History: {C.HISTORY_MODE} | Warmup: {C.WARMUP_STEPS} | Patience: {C.PATIENCE} | '
+          f'SeqDiff: {seq_diff_desc} | History: {C.HISTORY_MODE} | FailStreak: {C.FAIL_STREAK_MODE} | '
+          f'Warmup: {C.WARMUP_STEPS} | Patience: {C.PATIENCE} | '
           f'Questions: {C.NUM_OF_QUESTIONS} | EPOCH: {C.EPOCH}')
 
     loader_options = {'indexed': True, 'personal': C.TRANSITION == 'personal',
                       'warmup_steps': C.WARMUP_STEPS}
     eval_options = loader_options
-    if C.HISTORY_MODE != 'none' or exporting:
+    needs_target_history = (C.HISTORY_MODE != 'none' or C.FAIL_STREAK_MODE != 'none')
+    if needs_target_history or exporting:
         concepts = load_question_concepts(C.H_PATH, C.NUM_OF_QUESTIONS, C.NUM_OF_CONCEPTS)
         eval_options = dict(loader_options, question_concepts=concepts)
-    train_options = eval_options if C.HISTORY_MODE != 'none' else loader_options
+    train_options = eval_options if needs_target_history else loader_options
     train_loader = getTrainLoader(C.TRAIN_PATH, **train_options) if args.stage in ('train', 'all') else None
     valid_loader = getValidLoader(C.VALID_PATH, **eval_options) if needs_valid else None
     needs_test = args.stage in ('test', 'export', 'all') or (args.stage == 'train' and args.no_valid)

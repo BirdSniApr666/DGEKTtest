@@ -67,6 +67,9 @@ SEQ_DIFF_BRANCHES = ('both', 'cahg', 'dtg')
 SEQ_DIFF_BRANCH = 'both'
 HISTORY_MODES = ('none', 'route', 'shared', 'separate')
 HISTORY_MODE = 'none'
+FAIL_STREAK_MODES = ('none', 'bias', 'interact')
+FAIL_STREAK_MODE = 'none'
+FAIL_STREAK_DIM = 32
 WARMUP_STEPS = 0
 PATIENCE = 0
 MAX_CLUSTERS = 2
@@ -121,7 +124,8 @@ def apply_overrides(**kwargs):
 
 def configure_experiment(dataset, transition, alpha, seed, cahg='original',
                          history_mode='none', warmup_steps=0, dtg_mode='original',
-                         cahg_clusters=None, seq_diff=False, seq_diff_branch='both'):
+                         cahg_clusters=None, seq_diff=False, seq_diff_branch='both',
+                         fail_streak_mode='none'):
     """Set all dataset paths together and isolate named experiment artifacts."""
     if not math.isfinite(alpha) or alpha <= 0:
         raise ValueError('alpha must be finite and strictly positive')
@@ -144,6 +148,8 @@ def configure_experiment(dataset, transition, alpha, seed, cahg='original',
         raise ValueError('seq_diff_branch requires seq_diff=True')
     if history_mode not in HISTORY_MODES:
         raise ValueError(f'Unknown target history mode: {history_mode}')
+    if fail_streak_mode not in FAIL_STREAK_MODES:
+        raise ValueError(f'Unknown fail_streak_mode: {fail_streak_mode}')
     if not isinstance(warmup_steps, int) or isinstance(warmup_steps, bool) or warmup_steps < 0:
         raise ValueError('warmup_steps must be a non-negative integer')
     year = {'assist2009': '2009', 'assist2017': '2017', 'assistednet': 'ednet'}[dataset]
@@ -162,6 +168,8 @@ def configure_experiment(dataset, transition, alpha, seed, cahg='original',
         variant += f'_warmup{warmup_steps}'
     if history_mode != 'none':
         variant += f'_history_{history_mode}'
+    if fail_streak_mode != 'none':
+        variant += f'_fstreak_{fail_streak_mode}'
     run_dir = Path(dataset) / variant / f'seed{seed}'
     apply_overrides(
         DATASET=dataset, DATASET_DIR=data_dir, SPLIT_DIR=split_dir,
@@ -173,7 +181,8 @@ def configure_experiment(dataset, transition, alpha, seed, cahg='original',
         TRANSITION=transition, PERSONAL_ALPHA=alpha, CAHG=cahg,
         CAHG_CLUSTERS=clusters, DTG_MODE=dtg_mode, SEQ_DIFF=seq_diff,
         SEQ_DIFF_BRANCH=seq_diff_branch,
-        HISTORY_MODE=history_mode, WARMUP_STEPS=warmup_steps, SEED=seed,
+        HISTORY_MODE=history_mode, FAIL_STREAK_MODE=fail_streak_mode,
+        WARMUP_STEPS=warmup_steps, SEED=seed,
         OUT_DIR=str(ROOT_DIR / 'outputs' / run_dir),
         CKPT_DIR=str(ROOT_DIR / 'KnowledgeTracing' / 'model' / 'checkpoints' / run_dir),
     )

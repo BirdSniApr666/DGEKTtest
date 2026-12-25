@@ -17,6 +17,32 @@ class HistoryType(IntEnum):
 
 HISTORY_LABELS = tuple(kind.name.lower() for kind in HistoryType)
 
+FAIL_STREAK_BUCKET_LABELS = (
+    '0', '1', '2', '3', '4', '5', '6', '7', '8-10', '11-15', '16+',
+)
+NUM_FAIL_STREAK_BUCKETS = len(FAIL_STREAK_BUCKET_LABELS)
+
+
+def bucketize_consec_fails(counts):
+    """Map causal consecutive-failure counts >= 0 into 11 fine bucket IDs (0..10).
+
+    Mapping: 0->0, 1->1, ..., 7->7, 8..10->8, 11..15->9, 16+->10.
+    Works for both torch.Tensor and numpy.ndarray without mutating the input.
+    """
+    if hasattr(counts, 'clamp'):
+        c = counts.clamp_min(0)
+        b = c.clamp_max(7)
+        b = b.where(c <= 7, c.new_full(c.shape, 8))
+        b = b.where(c <= 10, c.new_full(c.shape, 9))
+        b = b.where(c <= 15, c.new_full(c.shape, 10))
+        return b
+    c = np.maximum(np.asarray(counts, dtype=np.int64), 0)
+    b = np.minimum(c, 7)
+    b = np.where(c >= 8, 8, b)
+    b = np.where(c >= 11, 9, b)
+    b = np.where(c >= 16, 10, b)
+    return b
+
 
 def load_question_concepts(path, num_questions, num_concepts):
     """Return each zero-based question's static tags, independent of its response."""
@@ -48,6 +74,7 @@ def iter_target_history(questions, answers, question_concepts, max_step):
         history_type = np.zeros(max_step, dtype=np.int8)
         previous_correct = np.full(max_step, -1, dtype=np.int8)
         evidence_step = np.full(max_step, -1, dtype=np.int32)
+        evidence_global_gap = np.full(max_step, -1, dtype=np.int32)
         consec_fails = np.zeros(max_step, dtype=np.int32)
         for step, question in enumerate(questions[start:start + max_step]):
             pos = start + step
@@ -75,6 +102,8 @@ def iter_target_history(questions, answers, question_concepts, max_step):
                 history_type[step] = kind
                 if question == prev_question:
                     consec_fails[step] = prev_fail_streak
+                if evidence >= 0:
+                    evidence_global_gap[step] = pos - evidence
                 if evidence >= start:
                     evidence_step[step] = evidence - start
                     previous_correct[step] = answers[evidence]
@@ -88,4 +117,5 @@ def iter_target_history(questions, answers, question_concepts, max_step):
             for tag in concepts:
                 last_concept[tag] = pos
         yield {'history_type': history_type, 'previous_correct': previous_correct,
-               'evidence_step': evidence_step, 'consec_fails': consec_fails}
+               'evidence_step': evidence_step, 'evidence_global_gap': evidence_global_gap,
+               'consec_fails': consec_fails}

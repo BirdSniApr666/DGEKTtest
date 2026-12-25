@@ -9,7 +9,9 @@ import math
 
 from KnowledgeTracing.hgnn_models import HGNN
 from KnowledgeTracing.Constant import Constants as C
-from KnowledgeTracing.data.target_history import HistoryType
+from KnowledgeTracing.data.target_history import (
+    HistoryType, NUM_FAIL_STREAK_BUCKETS, bucketize_consec_fails,
+)
 import torch.nn as nn
 import torch
 from KnowledgeTracing.DirectedGCN.GCN import GCN, HighPassGCN
@@ -54,11 +56,58 @@ class SeqDiffEncoder(nn.Module):
         return (x + delta.masked_fill(~active, 0)).masked_fill(~valid, 0)
 
 
+class FailStreakCalibrator(nn.Module):
+    """S5a target-conditioned causal consecutive-failure bucket calibrator.
+
+    Strictly operates on causal `consec_fails` (count of consecutive immediately
+    preceding failures on target question q_{t+1}, computed *before* answers[t+1])
+    and student hidden states [out_h_t; out_d_t]. Bucket 0 (consec_fails == 0)
+    is anchored to exact 0.0 so non-fail-streak targets (NAUC, spaced/outside
+    repeats) remain untouched and bucket biases have no gauge collinearity with
+    the output heads.
+
+    - mode='bias' (S5a-bias): 10 zero-initialized per-bucket calibration offsets.
+    - mode='interact' (S5a-interact): adds a bounded, scaled low-rank bilinear
+      interaction between the bucket embedding and student hidden state [out_h; out_d]
+      to improve within-bucket ranking AUC while starting identically at 0.0.
+    """
+
+    def __init__(self, mode, hidden_dim, emb_dim=32):
+        super().__init__()
+        if mode not in ('bias', 'interact'):
+            raise ValueError(f'Unsupported FailStreakCalibrator mode: {mode}')
+        if hidden_dim < 1 or emb_dim < 1:
+            raise ValueError('hidden_dim and emb_dim must be positive')
+        self.mode = mode
+        self.emb_dim = emb_dim
+        self.bucket_bias = nn.Embedding(NUM_FAIL_STREAK_BUCKETS, 1, padding_idx=0)
+        nn.init.zeros_(self.bucket_bias.weight)
+        if mode == 'interact':
+            self.state_proj = nn.Linear(2 * hidden_dim, emb_dim)
+            self.state_norm = nn.LayerNorm(emb_dim)
+            self.bucket_emb = nn.Embedding(NUM_FAIL_STREAK_BUCKETS, emb_dim, padding_idx=0)
+            nn.init.zeros_(self.bucket_emb.weight)
+            self.scale = emb_dim ** -0.5
+
+    def forward(self, consec_fails, out_h, out_d):
+        # consec_fails: [B, T-1] integer >= 0; out_h, out_d: [B, T-1, H]
+        buckets = bucketize_consec_fails(consec_fails).long()
+        active = (buckets > 0).to(out_h.dtype)
+        delta = self.bucket_bias(buckets).squeeze(-1)
+        if self.mode == 'interact':
+            state = torch.cat((out_h, out_d), dim=-1)
+            z = torch.tanh(self.state_norm(self.state_proj(state)))
+            inter = (z * self.bucket_emb(buckets)).sum(dim=-1) * self.scale
+            delta = delta + inter
+        return delta * active
+
+
 class DKT(nn.Module):
 
     def __init__(self, hidden_dim, layer_dim, G, adj_in, adj_out, personal_alpha=None,
                  history_mode='none', warmup_steps=0, dtg_mode='original', dtg_adjs=None,
-                 seq_diff=False, seq_diff_branch='both'):
+                 seq_diff=False, seq_diff_branch='both',
+                 fail_streak_mode='none', fail_streak_dim=None):
         super(DKT, self).__init__()
         if personal_alpha is not None and (not math.isfinite(personal_alpha) or personal_alpha <= 0):
             raise ValueError('personal_alpha must be a finite positive number')
@@ -82,6 +131,13 @@ class DKT(nn.Module):
             raise ValueError('seq_diff_branch requires seq_diff=True')
         self.seq_diff = seq_diff
         self.seq_diff_branch = seq_diff_branch
+        if fail_streak_mode not in C.FAIL_STREAK_MODES:
+            raise ValueError(f'Unknown fail_streak_mode: {fail_streak_mode}')
+        fs_dim = C.FAIL_STREAK_DIM if fail_streak_dim is None else fail_streak_dim
+        if not isinstance(fs_dim, int) or isinstance(fs_dim, bool) or fs_dim < 1:
+            raise ValueError('fail_streak_dim must be a positive integer')
+        self.fail_streak_mode = fail_streak_mode
+        self.fail_streak_dim = fs_dim
         if history_mode != 'none':
             # Element 0 is same-question history, element 1 is related-question history.
             self.history_bias = nn.Parameter(torch.zeros(2))
@@ -145,6 +201,12 @@ class DKT(nn.Module):
                 self.seq_diff_h = SeqDiffEncoder(C.EMB)
             if seq_diff_branch in ('both', 'dtg'):
                 self.seq_diff_d = SeqDiffEncoder(C.EMB)
+        if fail_streak_mode != 'none':
+            # Allocated last so backbone + SeqDiff RNG initialization matches the
+            # fail_streak_mode='none' anchor bit-for-bit under identical seeds.
+            self.fail_streak_calibrator = FailStreakCalibrator(
+                fail_streak_mode, hidden_dim, emb_dim=fs_dim,
+            )
 
     def forward(self, x):
         '''SkillGraph: HGCN'''
@@ -198,6 +260,8 @@ class DKT(nn.Module):
         elif warmup_cap > 0:
             raise ValueError('warmup_steps > 0 requires warmup_len in batch')
 
+        raw_h, raw_d = out_h, out_d
+
         '''logits'''
         logit_c = self.fc_c(out_h)
         logit_t = self.fc_t(out_d)
@@ -209,9 +273,22 @@ class DKT(nn.Module):
         emseble_logit = self.fc_ensemble(torch.cat([out_d, out_h], -1))
 
         heads = logit_c, logit_t, emseble_logit
-        if getattr(self, 'history_mode', 'none') == 'none':
+        delta = None
+        if getattr(self, 'history_mode', 'none') != 'none':
+            delta = self._history_correction(x)
+        if getattr(self, 'fail_streak_mode', 'none') != 'none':
+            fs_delta = self._fail_streak_correction(x, raw_h, raw_d)
+            delta = fs_delta if delta is None else (delta + fs_delta)
+        if delta is None:
             return heads
-        return (*heads, self._history_correction(x))
+        return (*heads, delta)
+
+    def _fail_streak_correction(self, batch, raw_h, raw_d):
+        """Causal per-target correction using consec_fails[:, 1:] and states at step <= t."""
+        if not isinstance(batch, dict) or 'consec_fails' not in batch:
+            raise ValueError('Fail-streak calibration requires indexed batches with consec_fails metadata.')
+        counts = batch['consec_fails'][:, 1:]
+        return self.fail_streak_calibrator(counts, raw_h[:, :-1, :], raw_d[:, :-1, :])
 
     def _history_correction(self, batch):
         """One correction per next-question target. Full-question KD uses the raw heads."""

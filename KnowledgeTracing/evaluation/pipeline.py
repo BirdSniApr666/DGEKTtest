@@ -138,13 +138,17 @@ def build_model(device: torch.device):
                     personal_alpha=alpha, history_mode=C.HISTORY_MODE,
                     warmup_steps=C.WARMUP_STEPS, dtg_mode=C.DTG_MODE,
                     dtg_adjs=dtg_adjs, seq_diff=C.SEQ_DIFF,
-                    seq_diff_branch=C.SEQ_DIFF_BRANCH).to(device)
+                    seq_diff_branch=C.SEQ_DIFF_BRANCH,
+                    fail_streak_mode=C.FAIL_STREAK_MODE,
+                    fail_streak_dim=C.FAIL_STREAK_DIM).to(device)
     else:
         adj_out, adj_in = get_adj(C.TRAIN_PATH)
         model = DKT(C.HIDDEN, C.LAYERS, G, adj_out.to(device), adj_in.to(device),
                     personal_alpha=alpha, history_mode=C.HISTORY_MODE,
                     warmup_steps=C.WARMUP_STEPS, dtg_mode=C.DTG_MODE,
-                    seq_diff=C.SEQ_DIFF, seq_diff_branch=C.SEQ_DIFF_BRANCH).to(device)
+                    seq_diff=C.SEQ_DIFF, seq_diff_branch=C.SEQ_DIFF_BRANCH,
+                    fail_streak_mode=C.FAIL_STREAK_MODE,
+                    fail_streak_dim=C.FAIL_STREAK_DIM).to(device)
     # The population prior and CAHG are rebuilt from these files on each run.
     model.graph_config = {'dataset': C.DATASET, 'transition': C.TRANSITION, 'alpha': alpha,
                           'train_sha256': file_sha256(C.TRAIN_PATH), 'h_sha256': file_sha256(C.H_PATH),
@@ -162,6 +166,19 @@ def build_model(device: torch.device):
         model.graph_config['warmup_steps'] = C.WARMUP_STEPS
     if C.HISTORY_MODE != 'none':
         model.graph_config.update(history_mode=C.HISTORY_MODE, history_window=C.MAX_STEP)
+    if C.FAIL_STREAK_MODE != 'none':
+        model.graph_config.update(
+            fail_streak_mode=C.FAIL_STREAK_MODE,
+            fail_streak_buckets='0_1_2_3_4_5_6_7_8-10_11-15_16+',
+        )
+        if C.FAIL_STREAK_MODE == 'interact':
+            model.graph_config['fail_streak_dim'] = C.FAIL_STREAK_DIM
+        n_fs = sum(p.numel() for p in model.fail_streak_calibrator.parameters())
+        summary = (f"[FailStreak S5a] mode={C.FAIL_STREAK_MODE}, "
+                   f"dim={C.FAIL_STREAK_DIM if C.FAIL_STREAK_MODE == 'interact' else 0}, "
+                   f"params={n_fs}")
+        logger.info(summary)
+        print(summary)
     if cahg_macro_edges is not None:
         model.cahg_macro_edges = cahg_macro_edges
     return model
@@ -211,6 +228,8 @@ def load_checkpoint(path: str, model, optimizer=None):
     saved_config = state.get('graph_config') if isinstance(state, dict) else getattr(state, 'graph_config', None)
     if saved_config is None and getattr(model, 'history_mode', 'none') != 'none':
         raise ValueError('Legacy checkpoints have no trained target-history weights; use --history-mode none.')
+    if saved_config is None and getattr(model, 'fail_streak_mode', 'none') != 'none':
+        raise ValueError('Legacy checkpoints were trained without --fail-streak-mode; use --fail-streak-mode none.')
     if saved_config is None and getattr(model, 'warmup_steps', 0) > 0:
         raise ValueError('Legacy checkpoints were trained without warmup prefix; use --warmup-steps 0.')
     if saved_config is None and getattr(model, 'seq_diff', False):
